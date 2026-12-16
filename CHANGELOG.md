@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changes in this fork
+
+Fixes and features taken from open upstream pull requests, some of them reworked. `docs/FORK.md` lists the database migrations this adds, how to merge upstream later, and the pull requests that were left out.
+
+- **Docker Desktop:** tasks get their own directory from the runner's volume, so commands no longer fail with `chdir ... no such file or directory`.
+- **Sandbox:** worker commands are confined with Landlock (`ARTEX_LANDLOCK`), every exec has its own connection, worker egress can use an upstream proxy (`ARTEX_EGRESS_UPSTREAM_PROXY`), and a browser MCP image trusts the recording CA.
+- **Findings:** a callback, beacon or retest verdict cannot verify a finding; findings can be archived and deleted in bulk; `GET /api/report?deliverable=1` separates unverified claims.
+- **Approvals:** request bodies and forwarding headers are no longer read as targets; a target approval can also grant task egress, when the operator selects it.
+- **Agents:** secrets recovered from a target are labelled and limited to its domain; the planner sees real asset IDs; placeholder targets are refused.
+- **LLM:** per-profile response timeouts, content chunk lists, a clear message when a provider refuses, and `gpt-6-luna` as the OpenAI default.
+- **Web UI:** proxy pool settings, goals in task templates, and assigning selected domains to a company.
+
 ### Added
 
 - **Optional world model sidecar (`artex-jepa`).** A new control-plane sidecar holds a small predictive model of a task's HTTP exchanges. The panel sends it secret-free structural descriptions of what its recording proxy captured for a task (no URL, header value, cookie, token, password or body text) and gets scores back. `ARTEX_JEPA_MODE` is `off` by default, so nothing changes; `shadow` compares the predictions with what happened and stores the calibration per task without acting on it; `active` also turns verified surprises into advisory hint nodes, which `prove_goal` refuses as evidence, and can hold a `WebFetch` call back once, which the worker can repeat to send. The model never names a host, widens scope or approves a rule, and a call is fail-open (25 ms deadline, a circuit breaker after the first failure). `ARTEX_JEPA_RECORD=true` keeps the transition archive the trainer reads, in every mode. The model starts untrained. `Dockerfile.jepa` and the `docker-compose.jepa.yml` overlay run it on an internal network only the panel joins, on a bridge isolated like a task's (Docker Engine 28 or later), with no host port and no egress, and a one-off `jepa-train` job with no network; the Helm chart adds it with `jepa.enabled`, behind a NetworkPolicy that admits only the panel. Checkpoints are safetensors files and nothing is ever unpickled, so weights from someone else cannot run code. A published checkpoint can be downloaded by a separate one-off command (`jepa-fetch` in Compose, `jepa.weights` in Helm, as a Job whose own NetworkPolicy opens TCP 443 on public addresses only): HTTPS only, at most 512 MiB, installed only once its SHA-256 matches, while the service itself keeps no egress. Releases publish the image as `ghcr.io/baarai/artex-jepa`, built from a hash-pinned lock with the CPU build of PyTorch, and `ARTEX_JEPA_IMAGE` makes the overlay pull it instead of building it. Status is read from `GET /api/jepa/status` and `GET /api/tasks/{id}/jepa`; migration `0039_jepa_world_model.sql` adds two per-task tables. See [docs/jepa.md](docs/jepa.md).
