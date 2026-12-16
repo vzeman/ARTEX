@@ -48,21 +48,36 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
-	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
-		Summary: "round 0 goal decomposition"})
-	goals, err := s.createGoals(ctx, t, func(r db.Activity) {
-		s.engine.emitActivity(t, r)
-	})
+	pendingSeedGoals := s.takePendingSeedGoals(t)
+	seeded := len(pendingSeedGoals) > 0
+	roundSummary := "round 0 goal decomposition"
+	if seeded {
+		roundSummary = "round 0 template goal seeding"
+	}
+	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round", Summary: roundSummary})
+	var goals []goalSpec
+	var err error
+	if seeded {
+		goals, err = s.seedTemplateGoals(t, pendingSeedGoals)
+	} else {
+		goals, err = s.createGoals(ctx, t, func(r db.Activity) {
+			s.engine.emitActivity(t, r)
+		})
+	}
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
 	if err != nil {
-		log.Printf("[goals] task %s goal decomposition failed: %v", t.ID, err)
+		failure := "Goal decomposition failed: " + err.Error()
+		if seeded {
+			failure = "Template goal seeding failed: " + err.Error()
+		}
+		log.Printf("[goals] task %s: %s", t.ID, failure)
 		s.engine.emitActivity(t, db.Activity{
 			Worker:  "planner",
 			Kind:    "result",
 			IsError: true,
-			Summary: "Goal decomposition failed: " + err.Error(),
+			Summary: failure,
 			Detail:  err.Error(),
 		})
 		if won, ferr := s.m.SetTaskStatusGuarded(t.ID, "failed", ""); ferr != nil {
@@ -83,6 +98,49 @@ func (s *Server) startTaskEngine(t *Task) {
 		return
 	}
 	s.engine.Run(s.ctx, t)
+}
+
+// takePendingSeedGoals atomically takes the in-memory template goal list so a
+// concurrent retarget or restart cannot leave stale goals for seeding.
+func (s *Server) takePendingSeedGoals(t *Task) []db.TemplateGoal {
+	if t == nil || s.m == nil {
+		return nil
+	}
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	goals := append([]db.TemplateGoal(nil), t.SeedGoals...)
+	t.SeedGoals = nil
+	return goals
+}
+
+// seedTemplateGoals materializes the ordered goal list copied from a Task
+// Template. It uses the same goal-node write path as set_goals, but records the
+// template as the origin and never calls the LLM decomposer.
+func (s *Server) seedTemplateGoals(t *Task, goals []db.TemplateGoal) ([]goalSpec, error) {
+	if t == nil || t.Store == nil {
+		return nil, fmt.Errorf("task store is not initialized")
+	}
+	out := make([]goalSpec, 0, len(goals))
+	for i, g := range goals {
+		text := strings.TrimSpace(g.Text)
+		if text == "" {
+			return nil, fmt.Errorf("goals[%d].text is required", i)
+		}
+		vulnclass := strings.TrimSpace(g.VulnClass)
+		payload := map[string]any{"text": text}
+		if vulnclass != "" {
+			payload["vulnclass"] = vulnclass
+		}
+		id, err := t.Store.AddGoal(payload, "template")
+		if err != nil {
+			return nil, fmt.Errorf("goals[%d]: %w", i, err)
+		}
+		if origin, _ := t.Store.OriginFactID(); origin > 0 && id > 0 {
+			_ = t.Store.Link(origin, db.RelSpawns, id)
+		}
+		out = append(out, goalSpec{Text: text, VulnClass: vulnclass})
+	}
+	return out, nil
 }
 
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {

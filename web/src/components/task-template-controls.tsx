@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { LibraryIcon, PlusIcon, SaveIcon, Settings2Icon, Trash2Icon } from "lucide-react";
+import { ArrowDownIcon, ArrowUpIcon, LibraryIcon, PlusIcon, SaveIcon, Settings2Icon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import {
@@ -44,13 +44,123 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import type { AssetInterceptRuleInput, TaskTemplate } from "@/lib/types";
+import type { AssetInterceptRuleInput, TaskTemplate, TemplateGoal } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 export type TaskTemplateDrafts = {
   newDraft: TemplateDraft | null;
   seedDraft: { key: string; draft: TemplateDraft } | null;
 };
+
+// TemplateGoalsEditor is a controlled ordered goal list shared by the template
+// manager and the create-task sheet. Empty is valid for a template (the LLM
+// decomposer runs); the create sheet blocks clearing a template's stored list.
+export function TemplateGoalsEditor({
+  value,
+  onChange,
+  disabled = false,
+  allowEmpty = true,
+}: {
+  value: TemplateGoal[];
+  onChange: (goals: TemplateGoal[]) => void;
+  disabled?: boolean;
+  allowEmpty?: boolean;
+}) {
+  function update(index: number, patch: Partial<TemplateGoal>) {
+    onChange(value.map((goal, i) => (i === index ? { ...goal, ...patch } : goal)));
+  }
+  function move(index: number, delta: number) {
+    const next = [...value];
+    const [goal] = next.splice(index, 1);
+    next.splice(index + delta, 0, goal);
+    onChange(next);
+  }
+  return (
+    <Field>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <FieldLabel>{t("Ordered goals")}</FieldLabel>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={disabled ? true : value.length >= 100}
+          onClick={() => onChange([...value, { text: "", vulnclass: "" }])}
+        >
+          <PlusIcon data-icon="inline-start" />
+          {t("Add goal")}
+        </Button>
+      </div>
+      <div className="grid gap-2">
+        {value.length === 0 && (
+          <p className="text-muted-foreground text-sm">
+            {allowEmpty
+              ? t("No stored goals; the LLM goal decomposer runs when this template is used.")
+              : t("Add at least one template goal or clear the template selection")}
+          </p>
+        )}
+        {value.map((goal, index) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: rows have no stable id; order is the value
+          <div key={index} className="grid gap-2 rounded-md border p-3 sm:grid-cols-[minmax(0,1fr)_12rem_auto]">
+            <Input
+              aria-label={t("Goal text")}
+              placeholder={t("A final, verifiable goal")}
+              value={goal.text}
+              disabled={disabled}
+              onChange={(event) => update(index, { text: event.target.value })}
+            />
+            <Input
+              aria-label={t("Vulnerability class (optional)")}
+              placeholder={t("Vuln class (optional)")}
+              value={goal.vulnclass ?? ""}
+              disabled={disabled}
+              onChange={(event) => update(index, { vulnclass: event.target.value })}
+            />
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={t("Move goal up")}
+                disabled={disabled ? true : index === 0}
+                onClick={() => move(index, -1)}
+              >
+                <ArrowUpIcon className="size-4" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label={t("Move goal down")}
+                disabled={disabled ? true : index === value.length - 1}
+                onClick={() => move(index, 1)}
+              >
+                <ArrowDownIcon className="size-4" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="text-destructive hover:text-destructive"
+                aria-label={t("Remove goal")}
+                disabled={disabled}
+                onClick={() => onChange(value.filter((_, i) => i !== index))}
+              >
+                <Trash2Icon className="size-4" />
+              </Button>
+            </div>
+          </div>
+        ))}
+      </div>
+      <FieldDescription>
+        {allowEmpty
+          ? t(
+              "These goals are seeded directly into new tasks in this order; no LLM goal decomposition runs. Leave empty to use the decomposer.",
+            )
+          : t("These goals are seeded directly into new tasks in this order; no LLM goal decomposition runs.")}
+      </FieldDescription>
+    </Field>
+  );
+}
 
 interface TaskTemplateManagerProps {
   drafts: React.RefObject<TaskTemplateDrafts>;
@@ -74,7 +184,7 @@ function TaskTemplateManager({
   onDeleted,
 }: TaskTemplateManagerProps) {
   const [state, dispatch] = React.useReducer(taskTemplateManagerReducer, initialTaskTemplateManagerState);
-  const { selectedID, draft } = state.editor;
+  const { selectedID, draft, goalsDirty } = state.editor;
   const activeSeed = React.useRef("");
   const { categories, deleteOpen } = state;
   const saving = state.requests.save.pending;
@@ -114,7 +224,8 @@ function TaskTemplateManager({
       draft.description.trim() ||
       draft.goal.trim() ||
       draft.categoryID != null ||
-      draft.interceptRules.length
+      draft.interceptRules.length ||
+      draft.goals.length
         ? draft
         : null;
   };
@@ -146,6 +257,9 @@ function TaskTemplateManager({
         .map((r) => ({ ...r, pattern: r.pattern.trim() }))
         .filter((r) => r.pattern !== ""),
     };
+    const goals = draft.goals
+      .map((goal) => ({ text: goal.text.trim(), vulnclass: goal.vulnclass?.trim() || undefined }))
+      .filter((goal) => goal.text !== "");
     if (!input.name || !input.description || !input.goal) {
       toast.error(t("Fill in the template name, description, and goal"));
       return;
@@ -156,7 +270,7 @@ function TaskTemplateManager({
     dispatch({ type: "request/started", key: "save" });
     try {
       if (selectedID == null) {
-        const created = await api.createTaskTemplate(input);
+        const created = await api.createTaskTemplate({ ...input, goals });
         // A pending save must not clear a different or subsequently edited draft.
         if (submittedSeed) {
           if (drafts.current.seedDraft?.key === submittedSeed && drafts.current.seedDraft.draft === submitted.draft)
@@ -166,7 +280,9 @@ function TaskTemplateManager({
         dispatch({ type: "templateCreated", template: created, submitted });
         toast.success(t("Template created"));
       } else {
-        const updated = await api.updateTaskTemplate(selectedID, input);
+        // Metadata-only edits omit goals so a stale editor cannot clear goals
+        // another editor saved while this draft was open.
+        const updated = await api.updateTaskTemplate(selectedID, goalsDirty ? { ...input, goals } : input);
         onUpdated(updated);
         dispatch({ type: "templateUpdated", template: updated, submitted });
         toast.success(t("Template updated"));
@@ -205,7 +321,7 @@ function TaskTemplateManager({
             <SheetTitle>{t("Task template management")}</SheetTitle>
             <SheetDescription>
               {t(
-                "Templates store the description, goal, category, and task-level intercept/allow rules; edits do not affect already-created tasks.",
+                "Templates store the description, goal, ordered goals, category, and task-level intercept/allow rules; edits do not affect already-created tasks.",
               )}
             </SheetDescription>
           </SheetHeader>
@@ -269,6 +385,11 @@ function TaskTemplateManager({
                     onChange={(event) => dispatch({ type: "draftChanged", patch: { goal: event.target.value } })}
                   />
                 </Field>
+                <TemplateGoalsEditor
+                  value={draft.goals}
+                  onChange={(goals) => dispatch({ type: "draftChanged", patch: { goals } })}
+                  disabled={saving}
+                />
                 <Field>
                   <FieldLabel htmlFor="task-template-category">{t("Task category")}</FieldLabel>
                   <NativeSelect
@@ -369,6 +490,7 @@ interface TaskTemplateControlsProps {
   goal: string;
   categoryID?: number;
   interceptRules?: AssetInterceptRuleInput[];
+  goals?: TemplateGoal[];
   selectedTemplateID: number | null;
   onSelectedTemplateIDChange: (id: number | null) => void;
   onApply: (template: TaskTemplate) => void;
@@ -381,6 +503,7 @@ export function TaskTemplateControls({
   goal,
   categoryID,
   interceptRules,
+  goals,
   selectedTemplateID,
   onSelectedTemplateIDChange,
   onApply,
@@ -422,6 +545,16 @@ export function TaskTemplateControls({
     dispatch({ type: "confirmClosed" });
   };
 
+  const goalsMatchTemplate = (template: TaskTemplate) => {
+    const local = goals ?? [];
+    const stored = template.goals ?? [];
+    if (local.length !== stored.length) return false;
+    return local.every((goal, index) => {
+      const other = stored[index];
+      return goal.text === other.text && (goal.vulnclass ?? "") === (other.vulnclass ?? "");
+    });
+  };
+
   const chooseTemplate = (template: TaskTemplate | null) => {
     if (!template) {
       dispatch({ type: "inputValueChanged", value: "" });
@@ -429,8 +562,9 @@ export function TaskTemplateControls({
       return;
     }
     dispatch({ type: "inputValueChanged", value: template.name });
-    const hasContent = description.trim() !== "" || goal.trim() !== "";
-    const changesContent = description !== template.description || goal !== template.goal;
+    const hasContent = description.trim() !== "" || goal.trim() !== "" || (goals?.length ?? 0) > 0;
+    const changesContent =
+      description !== template.description || goal !== template.goal || !goalsMatchTemplate(template);
     if (hasContent && changesContent) {
       dispatch({ type: "confirmRequested", template });
       return;
@@ -474,6 +608,7 @@ export function TaskTemplateControls({
                     goal,
                     categoryID: categoryID ?? null,
                     interceptRules: interceptRules ?? [],
+                    goals: goals ?? [],
                   },
                 })
               }
@@ -518,7 +653,7 @@ export function TaskTemplateControls({
         </Combobox>
         <FieldDescription>
           {t(
-            "Selecting copies the template's description, goal, category, and task-level rules; no link to the template is kept.",
+            "Selecting copies the template's description, goal, ordered goals, category, and task-level rules; no link to the template is kept.",
           )}
         </FieldDescription>
       </Field>

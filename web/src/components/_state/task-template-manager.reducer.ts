@@ -6,7 +6,7 @@ import {
   requestReducer,
 } from "@/lib/reducers/request";
 import { setSlice } from "@/lib/reducers/slice";
-import type { AssetInterceptRuleInput, TaskCategory, TaskTemplate } from "@/lib/types";
+import type { AssetInterceptRuleInput, TaskCategory, TaskTemplate, TemplateGoal } from "@/lib/types";
 
 export type TemplateDraft = {
   name: string;
@@ -14,10 +14,11 @@ export type TemplateDraft = {
   goal: string;
   categoryID: number | null;
   interceptRules: AssetInterceptRuleInput[];
+  goals: TemplateGoal[];
 };
 
 // TemplateSeed holds the initial values carried over from the creation form when using "Save as template".
-export type TemplateSeed = Pick<TemplateDraft, "description" | "goal" | "categoryID" | "interceptRules">;
+export type TemplateSeed = Pick<TemplateDraft, "description" | "goal" | "categoryID" | "interceptRules" | "goals">;
 
 type TemplateRequest = "save" | "delete";
 
@@ -25,6 +26,8 @@ type TemplateRequest = "save" | "delete";
 export type TemplateEditor = {
   selectedID: number | null;
   draft: TemplateDraft;
+  /** True once the ordered goal list changed in this editor session. */
+  goalsDirty: boolean;
 };
 
 export type TaskTemplateManagerState = {
@@ -54,6 +57,7 @@ export const emptyDraft = (): TemplateDraft => ({
   goal: "",
   categoryID: null,
   interceptRules: [],
+  goals: [],
 });
 
 export function templateDraft(template: TaskTemplate): TemplateDraft {
@@ -63,11 +67,12 @@ export function templateDraft(template: TaskTemplate): TemplateDraft {
     goal: template.goal,
     categoryID: template.category_id ?? null,
     interceptRules: template.intercept_rules ?? [],
+    goals: template.goals ?? [],
   };
 }
 
 export const initialTaskTemplateManagerState: TaskTemplateManagerState = {
-  editor: { selectedID: null, draft: emptyDraft() },
+  editor: { selectedID: null, draft: emptyDraft(), goalsDirty: false },
   categories: [],
   deleteOpen: false,
   requests: createRequests(["save", "delete"]),
@@ -77,8 +82,8 @@ function edit(state: TaskTemplateManagerState, template: TaskTemplate | null): T
   return {
     ...state,
     editor: template
-      ? { selectedID: template.id, draft: templateDraft(template) }
-      : { selectedID: null, draft: emptyDraft() },
+      ? { selectedID: template.id, draft: templateDraft(template), goalsDirty: false }
+      : { selectedID: null, draft: emptyDraft(), goalsDirty: false },
   };
 }
 
@@ -93,10 +98,14 @@ export function taskTemplateManagerReducer(
     case "managerOpened":
       // Opening with a seed ("Save as template") starts a new template from it; otherwise edit the first template.
       if (action.seed) {
-        const { description, goal, categoryID, interceptRules } = action.seed;
+        const { description, goal, categoryID, interceptRules, goals } = action.seed;
         return {
           ...state,
-          editor: { selectedID: null, draft: { name: "", description, goal, categoryID, interceptRules } },
+          editor: {
+            selectedID: null,
+            draft: { name: "", description, goal, categoryID, interceptRules, goals },
+            goalsDirty: false,
+          },
         };
       }
       return edit(state, action.templates[0] ?? null);
@@ -104,8 +113,13 @@ export function taskTemplateManagerReducer(
       return edit(state, action.template);
     case "newStarted":
       return edit(state, null);
-    case "draftChanged":
-      return { ...state, editor: { ...state.editor, draft: { ...state.editor.draft, ...action.patch } } };
+    case "draftChanged": {
+      const goalsDirty = state.editor.goalsDirty || Object.hasOwn(action.patch, "goals");
+      return {
+        ...state,
+        editor: { ...state.editor, goalsDirty, draft: { ...state.editor.draft, ...action.patch } },
+      };
+    }
     case "templateCreated":
     case "templateUpdated":
       return state.editor === action.submitted ? edit(state, action.template) : state;
