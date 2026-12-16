@@ -100,6 +100,9 @@ type ChatBridgeApproval struct {
 
 // CreateChatBridgeApproval records a push before it is sent, so a second
 // pusher (or a restart) cannot send the same request to the same chat twice.
+// The request is read under a share lock and must still be pending, on the
+// first claim as on a retry: a decision recorded before the claim is seen, and
+// one being recorded is waited for, so a decided request is never pushed.
 // A row whose send failed before any message was stored is re-armed for the
 // retry: the nonce rotates, so buttons of an earlier attempt that did land
 // stop working, and created_at restarts, so the close loop does not treat
@@ -113,7 +116,9 @@ type ChatBridgeApproval struct {
 func (d *DB) CreateChatBridgeApproval(ctx context.Context, kind, chatID string, pendingID int64, nonceHash, text string, expires time.Time) (id int64, created bool, err error) {
 	err = d.QueryRowContext(ctx, `
 INSERT INTO chat_bridge_approvals(kind, chat_id, pending_id, nonce_hash, message_text, expires_at)
-VALUES($1, $2, $3, $4, $5, $6)
+SELECT $1, $2, p.id, $4, $5, $6 FROM (
+  SELECT id FROM intercept_pending WHERE id=$3 AND status='pending' FOR SHARE
+) p
 ON CONFLICT (kind, chat_id, pending_id) DO UPDATE SET
   nonce_hash=EXCLUDED.nonce_hash,
   message_text=EXCLUDED.message_text,
@@ -127,7 +132,6 @@ WHERE chat_bridge_approvals.closed_by='send-failed'
   AND chat_bridge_approvals.closed_at IS NOT NULL
   AND chat_bridge_approvals.send_attempts < $7
   AND chat_bridge_approvals.closed_at < NOW() - ($8 * INTERVAL '1 second')
-  AND EXISTS (SELECT 1 FROM intercept_pending p WHERE p.id=chat_bridge_approvals.pending_id AND p.status='pending')
 RETURNING id`, kind, chatID, pendingID, nonceHash, text, expires, chatBridgeApprovalMaxSendAttempts, chatBridgeApprovalSendRetryBackoff.Seconds()).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil

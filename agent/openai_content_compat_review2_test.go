@@ -74,6 +74,9 @@ func TestOpenAIContentCompatMalformedChunksStayUnchanged(t *testing.T) {
 		`{"choices":[{"index":0,"message":{"content":[{"type":"text","text":42}]}}]}`,
 		`{"choices":[{"index":0,"message":{"content":[{"type":5,"text":"hi"}]}}]}`,
 		`{"choices":[{"index":0,"message":{"content":[42]}}]}`,
+		`{"choices":[{"index":0,"message":{"content":[null]}}]}`,
+		`{"choices":[{"index":0,"message":{"content":[{"type":null,"text":"hi"}]}}]}`,
+		`{"choices":[{"index":0,"message":{"content":[{"type":"text","text":null}]}}]}`,
 	}
 	for _, body := range bodies {
 		resp := &http.Response{

@@ -111,10 +111,12 @@ func extractDeclared(toolName string, input []byte) targetList {
 		out.scanCommand(declaredFields(input).Command)
 	case "shell_send":
 		f := declaredFields(input)
-		out.scanCommand(f.Text)
-		out.scanCommand(f.Paste)
+		// Always the full scan: this text is typed into a terminal that may
+		// already hold part of a line, so it is not known to be one command.
+		out.scan(f.Text)
+		out.scan(f.Paste)
 		if decoded := decodeDeclaredHex(f.Hex); decoded != "" {
-			out.scanCommand(decoded)
+			out.scan(decoded)
 		}
 	default:
 		out.scanStrings(input)

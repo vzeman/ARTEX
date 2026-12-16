@@ -81,7 +81,7 @@ var wgetOptions = commandOptionSet{
 	longFlags: nameSet("quiet verbose no-verbose recursive mirror page-requisites no-parent " +
 		"no-host-directories no-directories convert-links backup-converted continue server-response " +
 		"timestamping no-clobber no-check-certificate inet4-only inet6-only spider delete-after " +
-		"content-disposition trust-server-names https-only compression no-cache ignore-length " +
+		"content-disposition trust-server-names https-only no-cache ignore-length " +
 		"auth-no-challenge debug show-progress no-iri iri no-cookies keep-session-cookies " +
 		"no-http-keep-alive no-dns-cache dns-cache ignore-case no-glob glob no-passive-ftp passive-ftp " +
 		"preserve-permissions retr-symlinks unlink force-directories"),
@@ -92,7 +92,7 @@ var wgetOptions = commandOptionSet{
 		"method progress limit-rate bind-address dns-timeout connect-timeout read-timeout max-redirect " +
 		"user password restrict-file-names secure-protocol ca-directory crl-file random-file egd-file " +
 		"warc-file warc-header warc-max-size warc-dedup rejected-log local-encoding remote-encoding " +
-		"hsts-file report-speed cut-dirs reject-regex accept-regex regex-type"),
+		"hsts-file compression report-speed cut-dirs reject-regex accept-regex regex-type"),
 	longData: nameSet("post-data post-file body-data body-file"),
 }
 
@@ -131,6 +131,11 @@ func (l *targetList) scanCurlOrWget(command string) bool {
 	optionsDone := false
 	for _, w := range words[1:] {
 		if skipData {
+			if !w.Literal {
+				// A glob can expand to several words and shift every option
+				// after it, so which word is the URL is not known.
+				return false
+			}
 			blank(w)
 			skipData = false
 			continue

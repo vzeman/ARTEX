@@ -358,39 +358,46 @@ func (s *Server) fingerprintTransport(taskID string, policy *sandbox.EgressPolic
 	if s != nil && s.m != nil {
 		if recorder := s.m.Traffic(); recorder != nil && s.m.TrafficEnabled() {
 			proxy := httpToolProxy{url: proxyURLString(recorder.ProxyAddr()), caFile: recorder.CACertPath()}
-			if tr, ok := s.httpProxyTransport(proxy); tr != nil && ok {
-				transport := &fingerprintProxyTransport{Transport: tr}
-				baseDial := (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-				tr.DialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-					conn, err := baseDial(dialCtx, network, addr)
-					if err != nil {
-						return nil, err
-					}
-					errorState, _ := dialCtx.Value(fingerprintUpstreamErrorKey{}).(*fingerprintUpstreamError)
-					values := context.WithoutCancel(dialCtx)
-					release, err := recorder.PinUpstreamForTask(dialCtx, conn.LocalAddr(), taskID,
-						func(legCtx context.Context, network, target string, open func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
-							pinCtx, cancel := context.WithCancel(values)
-							defer cancel()
-							defer context.AfterFunc(legCtx, cancel)()
-							dial := intercept.PinnedDialerVia("target_fingerprint", true, open)
-							if policy != nil {
-								dial = agent.SandboxScopeDialContext("target_fingerprint", policy, dial)
-							}
-							conn, err := dial(pinCtx, network, target)
-							if errorState != nil {
-								errorState.record(err)
-							}
-							return conn, err
-						})
-					if err != nil {
-						_ = conn.Close()
-						return nil, err
-					}
-					return &fingerprintPinnedConn{Conn: conn, release: release}, nil
-				}
-				return transport
+			// The recorder is selected by the capture state alone: an address
+			// that is not a literal loopback IP (-proxy localhost:8788) must not
+			// silently move the request onto a route nobody records.
+			tr, _ := s.httpProxyTransport(proxy)
+			if tr == nil {
+				return &fingerprintProxyTransport{Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) {
+					return nil, errors.New("target fingerprint: the recording proxy address is not usable")
+				}}}
 			}
+			transport := &fingerprintProxyTransport{Transport: tr}
+			baseDial := (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+			tr.DialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := baseDial(dialCtx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				errorState, _ := dialCtx.Value(fingerprintUpstreamErrorKey{}).(*fingerprintUpstreamError)
+				values := context.WithoutCancel(dialCtx)
+				release, err := recorder.PinUpstreamForTask(dialCtx, conn.LocalAddr(), taskID,
+					func(legCtx context.Context, network, target string, open func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+						pinCtx, cancel := context.WithCancel(values)
+						defer cancel()
+						defer context.AfterFunc(legCtx, cancel)()
+						dial := intercept.PinnedDialerVia("target_fingerprint", true, open)
+						if policy != nil {
+							dial = agent.SandboxScopeDialContext("target_fingerprint", policy, dial)
+						}
+						conn, err := dial(pinCtx, network, target)
+						if errorState != nil {
+							errorState.record(err)
+						}
+						return conn, err
+					})
+				if err != nil {
+					_ = conn.Close()
+					return nil, err
+				}
+				return &fingerprintPinnedConn{Conn: conn, release: release}, nil
+			}
+			return transport
 		}
 		if proxy := proxyURLString(s.m.GlobalProxy()); proxy != "" {
 			open, err := traffic.ProxyDialer(proxy)

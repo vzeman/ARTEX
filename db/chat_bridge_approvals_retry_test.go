@@ -70,7 +70,7 @@ func TestChatBridgeApprovalRetrySQLShape(t *testing.T) {
 			t.Errorf("ToPush query missing %q:\n%s", want, toPush)
 		}
 	}
-	for _, want := range []string{"DO UPDATE", "nonce_hash=EXCLUDED.nonce_hash", "closed_at=NULL", "closed_by=''", "send_attempts=chat_bridge_approvals.send_attempts+1", "closed_by='send-failed'", "message_id=''", "chat_bridge_approvals.send_attempts < $7", "chat_bridge_approvals.closed_at < NOW() - ($8 * INTERVAL '1 second')", "EXISTS (SELECT 1 FROM intercept_pending p WHERE p.id=chat_bridge_approvals.pending_id AND p.status='pending')"} {
+	for _, want := range []string{"DO UPDATE", "nonce_hash=EXCLUDED.nonce_hash", "closed_at=NULL", "closed_by=''", "send_attempts=chat_bridge_approvals.send_attempts+1", "closed_by='send-failed'", "message_id=''", "chat_bridge_approvals.send_attempts < $7", "chat_bridge_approvals.closed_at < NOW() - ($8 * INTERVAL '1 second')", "FROM intercept_pending WHERE id=$3 AND status='pending' FOR SHARE"} {
 		if !strings.Contains(create, want) {
 			t.Errorf("Create query missing %q:\n%s", want, create)
 		}
@@ -139,6 +139,16 @@ func TestChatBridgeApprovalSendFailedRetry(t *testing.T) {
 			t.Fatal(err)
 		}
 		return id, created
+	}
+
+	// A first claim after the request was decided: the caller's listing is
+	// stale, and nothing may be sent.
+	decidedFirst := newPending()
+	if _, err := d.Exec(`UPDATE intercept_pending SET status='denied', decided_at=NOW() WHERE id=$1`, decidedFirst); err != nil {
+		t.Fatal(err)
+	}
+	if _, created := create(decidedFirst, "first-claim-after-decision"); created {
+		t.Fatal("a request that was already denied was claimed for its first push")
 	}
 
 	// A send that failed is offered again after the backoff, not before.

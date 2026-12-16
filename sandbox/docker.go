@@ -1717,7 +1717,7 @@ func (b *DockerBackend) ensureExecWorkdir(ctx context.Context, workerID, workdir
 		return fmt.Errorf("workdir %q is outside /workspace", workdir)
 	}
 	workdir = clean
-	mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	mctx, cancel := context.WithTimeout(ctx, 60*time.Second) // generous: a slow engine is not a failed exec
 	defer cancel()
 	createResp, err := b.dockerDo(mctx, http.MethodPost, "/containers/"+url.PathEscape(workerID)+"/exec", map[string]any{
 		"AttachStdout": true,

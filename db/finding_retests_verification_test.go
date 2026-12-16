@@ -38,6 +38,25 @@ func verificationOf(t *testing.T, d *DB, fid int64) (status string, poe int, not
 	return
 }
 
+func bindSnapshot(t *testing.T, d *DB, fid int64, id, rawURL string, status int) {
+	t.Helper()
+	if _, err := d.Exec(`INSERT INTO traffic_evidence_snapshots
+		(id,source_traffic_id,captured_at,url,method,status,req_head,resp_head,req_hash,resp_hash,req_len,resp_len)
+		VALUES ($1,$1,0,$2,'GET',$3,'','','','',0,0)
+		ON CONFLICT (id) DO NOTHING`, id, rawURL, status); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO finding_traffic_bindings(finding_id,snapshot_id,role,position)
+		VALUES ($1,$2,'proof',0) ON CONFLICT (finding_id,snapshot_id) DO NOTHING`, fid, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func bindRetestProof(t *testing.T, d *DB, fid int64) {
+	t.Helper()
+	bindSnapshot(t, d, fid, fmt.Sprintf("retest-proof-%d", fid), "https://target.example/proof", 200)
+}
+
 func TestRetestReproducedDoesNotVerifyUnverifiedFinding(t *testing.T) {
 	d, fid := retestDB(t)
 	bindRetestProof(t, d, fid)

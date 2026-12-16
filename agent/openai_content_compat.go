@@ -198,6 +198,9 @@ func openAIContentArrayText(raw json.RawMessage) (string, bool) {
 		if len(chunkTrimmed) == 0 {
 			continue
 		}
+		if bytes.Equal(chunkTrimmed, []byte("null")) {
+			return "", false
+		}
 		if chunkTrimmed[0] == '"' {
 			var s string
 			if err := json.Unmarshal(chunkTrimmed, &s); err != nil {
@@ -212,6 +215,9 @@ func openAIContentArrayText(raw json.RawMessage) (string, bool) {
 		}
 		var typ string
 		if rawType, ok := chunk["type"]; ok {
+			if bytes.Equal(bytes.TrimSpace(rawType), []byte("null")) {
+				return "", false
+			}
 			if err := json.Unmarshal(rawType, &typ); err != nil {
 				return "", false
 			}
@@ -225,6 +231,9 @@ func openAIContentArrayText(raw json.RawMessage) (string, bool) {
 		}
 		var text string
 		if rawText, ok := chunk["text"]; ok {
+			if bytes.Equal(bytes.TrimSpace(rawText), []byte("null")) {
+				return "", false
+			}
 			if err := json.Unmarshal(rawText, &text); err != nil {
 				return "", false
 			}
