@@ -1,10 +1,12 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,7 +32,7 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
-	s.seed(t, seedText)
+	s.seed(t, s.seedTargetText(t, seedText))
 	s.fingerprintTaskAsync(t, seedText)
 	if seedFirstIntent {
 		s.seedFirstIntent(t)
@@ -472,4 +474,64 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		return nil, fmt.Errorf("goal decomposition produced no valid goals")
 	}
 	return specs, nil
+}
+
+// seedTargetText returns the text the root target is seeded from. The task's
+// enabled allow rules that name one target exactly are the operator's explicit
+// scope. When the free text names another host first (a resolver, an OSINT
+// service, a tool's home page), the first such rule wins over it. Text that
+// already names an allowed host is kept, with its scheme and port.
+func (s *Server) seedTargetText(t *Task, text string) string {
+	if t == nil || s.m == nil {
+		return text
+	}
+	as := s.m.Assets()
+	taskID, err := parseTaskID(t.ID)
+	if as == nil || err != nil {
+		return text
+	}
+	rules, err := as.ListTaskInterceptRules(taskID)
+	if err != nil {
+		return text
+	}
+	if target := seedTargetFromRules(rules, text); target != "" {
+		return target
+	}
+	return text
+}
+
+// seedTargetFromRules picks the first enabled allow rule (by id) that names one
+// target exactly and renders it as seedable text. It returns "" when there is
+// none, or when one of them already names the host that text would seed.
+func seedTargetFromRules(rules []db.AssetInterceptRule, text string) string {
+	_, textHost, _, textOK := parseTarget(text)
+	rules = slices.Clone(rules)
+	slices.SortStableFunc(rules, func(a, b db.AssetInterceptRule) int { return cmp.Compare(a.ID, b.ID) })
+	first := ""
+	for _, r := range rules {
+		p := strings.TrimSpace(r.Pattern)
+		if !r.Enabled || r.Action != "allow" || p == "" {
+			continue
+		}
+		target := ""
+		switch r.Kind {
+		case "exact_url", "exact_ip":
+			target = p
+		case "exact_domain":
+			target = "https://" + p
+		default:
+			continue
+		}
+		_, host, _, ok := parseTarget(target)
+		if !ok {
+			continue
+		}
+		if textOK && host == textHost {
+			return ""
+		}
+		if first == "" {
+			first = target
+		}
+	}
+	return first
 }
