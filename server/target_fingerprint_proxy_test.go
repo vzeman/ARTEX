@@ -1,0 +1,132 @@
+package server
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/sandbox"
+	"github.com/Autumn-27/artex/traffic"
+)
+
+func TestFingerprintTransportUsesConfiguredProxy(t *testing.T) {
+	t.Run("global proxy without capture", func(t *testing.T) {
+		m := &Manager{globalProxy: "http://global-proxy.example:3128"}
+		tr := (&Server{m: m}).fingerprintTransport("42", nil)
+		if tr.Proxy != nil || tr.DialContext == nil {
+			t.Fatalf("capture-off global proxy transport = %+v, want pinned tunnel dialer without net/http proxy resolution", tr)
+		}
+		if _, err := tr.DialContext(context.Background(), "tcp", "target.example:80"); err == nil || !strings.Contains(err.Error(), intercept.TargetGateUnavailable) {
+			t.Fatalf("capture-off global proxy dial without target scope = %v, want refusal", err)
+		}
+	})
+
+	t.Run("recording proxy while capture is on", func(t *testing.T) {
+		recorder, err := traffic.Open(t.TempDir(), "127.0.0.1:43188")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = recorder.Close() })
+
+		m := &Manager{traffic: recorder, trafficOn: true, globalProxy: "http://global-proxy.example:3128"}
+		tr := (&Server{m: m}).fingerprintTransport("42", nil)
+		assertFingerprintProxy(t, tr, recorder.ProxyAddr())
+	})
+}
+
+func TestFingerprintTransportReturnsPinnedUpstreamDialError(t *testing.T) {
+	addr := recordingProxyTestAddr(t)
+	recorder, err := traffic.Open(t.TempDir(), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = recorder.Close() })
+	started := make(chan error, 1)
+	go func() { started <- recorder.Start() }()
+	waitUntil(t, "local recording proxy", func() bool {
+		select {
+		case err := <-started:
+			t.Fatalf("recording proxy exited: %v", err)
+		default:
+		}
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	})
+
+	tr := (&Server{m: &Manager{traffic: recorder, trafficOn: true}}).fingerprintTransport("42", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://target.example/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := tr.RoundTrip(req)
+	if resp != nil {
+		resp.Body.Close()
+		t.Fatalf("pinned upstream refusal: status=%d err=%v, want no response", resp.StatusCode, err)
+	}
+	if err == nil || !strings.Contains(err.Error(), intercept.TargetGateUnavailable) {
+		t.Fatalf("pinned upstream refusal: resp=%v err=%v, want the dial error", resp, err)
+	}
+}
+
+func TestFingerprintGlobalProxyOpensSandboxPinnedAddress(t *testing.T) {
+	policy, err := sandbox.NewEgressPolicy("42", []string{"target.example"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy.Resolver = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("203.0.113.7")}, nil
+	}
+
+	var opened string
+	tr := fingerprintTransportVia(policy, func(_ context.Context, _, addr string) (net.Conn, error) {
+		opened = addr
+		client, peer := net.Pipe()
+		_ = peer.Close()
+		return client, nil
+	})
+	ctx := intercept.WithTargetScope(context.Background(), intercept.TargetScope{Enabled: func() bool { return false }})
+	conn, err := tr.DialContext(ctx, "tcp", "target.example:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if opened != "203.0.113.7:80" {
+		t.Fatalf("global proxy tunnel opened %q, want sandbox-pinned target address", opened)
+	}
+
+	opened = ""
+	policy.Resolver = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+	}
+	if conn, err := tr.DialContext(ctx, "tcp", "target.example:80"); err == nil {
+		_ = conn.Close()
+		t.Fatal("metadata-address rebound was opened through global proxy")
+	}
+	if opened != "" {
+		t.Fatalf("global proxy opener received rebound address %q", opened)
+	}
+}
+
+func assertFingerprintProxy(t *testing.T, tr *fingerprintProxyTransport, want string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, "http://target.example/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := tr.Proxy(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.String() != want {
+		t.Fatalf("fingerprint proxy = %v, want %s", got, want)
+	}
+}
