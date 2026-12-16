@@ -522,6 +522,16 @@ func (b *DockerBackend) checkNetwork(ctx context.Context, name string, internal 
 	return nil
 }
 
+// networkPoolHint says what to do when Docker has no address range left for a
+// new network. Every task needs its own network, so no task can run until then,
+// and the daemon's message does not name a remedy.
+func networkPoolHint(body string) string {
+	if !strings.Contains(body, "address pools have been fully subnetted") && !strings.Contains(body, "available, non-overlapping IPv4 address pool") {
+		return ""
+	}
+	return " (Docker has no free network range left: remove networks you no longer use, `docker network prune` removes all that no container uses, or add a range under default-address-pools in the Docker daemon settings)"
+}
+
 func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal bool, taskID string) error {
 	if err := b.checkNetwork(ctx, name, internal, taskID); !errors.Is(err, ErrNotFound) {
 		return err
@@ -550,7 +560,7 @@ func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal
 	}
 	if cresp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(cresp.Body, 4096))
-		return fmt.Errorf("create network %s: HTTP %d: %s", name, cresp.StatusCode, string(raw))
+		return fmt.Errorf("create network %s: HTTP %d: %s%s", name, cresp.StatusCode, string(raw), networkPoolHint(string(raw)))
 	}
 	return nil
 }
