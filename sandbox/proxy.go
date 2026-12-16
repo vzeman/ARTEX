@@ -479,6 +479,11 @@ func egressErrorStatus(err error) int {
 // unreachable for a name without addresses, 0x05 connection refused for an
 // upstream failure, 0x02 not allowed by ruleset otherwise.
 func socksReplyCode(err error) byte {
+	if errors.Is(err, ErrUpstreamUnavailable) {
+		// The operator's upstream proxy is down: not a statement about the target,
+		// which a scanner would otherwise report as a closed port.
+		return 0x01
+	}
 	switch {
 	case errors.Is(err, ErrEgressDNS):
 		return 0x04

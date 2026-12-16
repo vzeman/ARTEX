@@ -84,6 +84,11 @@ type DockerConfig struct {
 	// The worker runs as uid 10001, so it needs this supplementary group to open
 	// the device. 0 adds no group.
 	WorkerKVMGID int
+	// EgressUpstream is a proxy URL every task's egress proxy connects through
+	// (ARTEX_EGRESS_UPSTREAM_PROXY). Empty keeps the direct dial. A proxy
+	// container is recreated when the runner restarts, so a changed value
+	// reaches every task's next command.
+	EgressUpstream string
 }
 
 // captureRequest is the capture state one exec request asks for.
@@ -1643,6 +1648,12 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 			return nil, err
 		}
 		b.applyTaskExtraHosts(proxyHostCfg)
+		// Omit the variable when unset so the serialized spec stays byte-identical
+		// to the pre-feature form for deployments without an upstream proxy.
+		if b.cfg.EgressUpstream != "" {
+			env := proxySpec["Env"].([]string)
+			proxySpec["Env"] = append(env, EnvEgressUpstream+"="+b.cfg.EgressUpstream)
+		}
 		// Omit "Dns" when unset so the serialized spec stays byte-identical
 		// to the pre-feature form for ARTEX_TASK_DNS-less deployments.
 		if len(b.cfg.TaskDNS) > 0 {
