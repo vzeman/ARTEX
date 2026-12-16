@@ -185,6 +185,23 @@ func ValidateExecRequest(req *ExecRequest) error {
 		}
 		req.Workdir = clean
 	}
+	if len(req.PathGrants) > MaxPathGrants {
+		return fmt.Errorf("%w: more than %d path grants", ErrBadRequest, MaxPathGrants)
+	}
+	seenGrant := map[string]bool{}
+	kept := req.PathGrants[:0:0]
+	for _, g := range req.PathGrants {
+		if _, err := g.LandlockRule(); err != nil {
+			return fmt.Errorf("%w: %v", ErrBadRequest, err)
+		}
+		key := g.Path + "\x00" + g.Access
+		if seenGrant[key] {
+			continue
+		}
+		seenGrant[key] = true
+		kept = append(kept, g)
+	}
+	req.PathGrants = kept
 	if len(req.ScopeDomains) > MaxScopeEntries || len(req.ScopeCIDRs) > MaxScopeEntries {
 		return fmt.Errorf("%w: more than %d scope entries", ErrBadRequest, MaxScopeEntries)
 	}
