@@ -2997,5 +2997,11 @@
   "Profile saved. The timeout was updated in another session.": "Profil enregistré. Le délai d’attente a été modifié dans une autre session.",
   "Test saved profile": "Tester le profil enregistré",
   "Connected, but the server did not confirm the timeout used for this test.": "Connexion établie, mais le serveur n’a pas confirmé le délai d’attente utilisé pour ce test.",
-  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "Profil enregistré, mais le serveur n’a pas confirmé le délai. Vérifiez la version du serveur et enregistrez à nouveau le délai."
+  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "Profil enregistré, mais le serveur n’a pas confirmé le délai. Vérifiez la version du serveur et enregistrez à nouveau le délai.",
+  "Archive vulnerability": "Archiver la vulnérabilité",
+  "Archive this vulnerability?": "Archiver cette vulnérabilité ?",
+  "\"{name}\" will be hidden from the default findings list. Its evidence is kept; restore it anytime from the Archived view.": "« {name} » sera masqué de la liste des constats par défaut. Ses preuves sont conservées ; restaurez-le à tout moment depuis la vue « Archivées ».",
+  "Vulnerability archived": "Vulnérabilité archivée",
+  "Restore this vulnerability": "Restaurer cette vulnérabilité",
+  "Vulnerability restored": "Vulnérabilité restaurée"
 }

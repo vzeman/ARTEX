@@ -2997,5 +2997,11 @@
   "Profile saved. The timeout was updated in another session.": "設定已儲存，逾時時間沿用其他工作階段更新後的值。",
   "Test saved profile": "測試已儲存的設定",
   "Connected, but the server did not confirm the timeout used for this test.": "已連線，但伺服器未確認本次測試使用的逾時設定。",
-  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "模型設定已儲存，但伺服器未確認逾時設定。請檢查伺服器版本後重新儲存逾時設定。"
+  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "模型設定已儲存，但伺服器未確認逾時設定。請檢查伺服器版本後重新儲存逾時設定。",
+  "Archive vulnerability": "歸檔漏洞",
+  "Archive this vulnerability?": "確認歸檔此漏洞？",
+  "\"{name}\" will be hidden from the default findings list. Its evidence is kept; restore it anytime from the Archived view.": "「{name}」將從預設漏洞清單中隱藏。其證據會保留；您可隨時在「已歸檔」檢視中還原。",
+  "Vulnerability archived": "漏洞已歸檔",
+  "Restore this vulnerability": "還原此漏洞",
+  "Vulnerability restored": "漏洞已還原"
 }

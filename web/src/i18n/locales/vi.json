@@ -2997,5 +2997,11 @@
   "Profile saved. The timeout was updated in another session.": "Đã lưu hồ sơ. Thời gian chờ đã được cập nhật trong một phiên khác.",
   "Test saved profile": "Kiểm tra hồ sơ đã lưu",
   "Connected, but the server did not confirm the timeout used for this test.": "Đã kết nối nhưng máy chủ chưa xác nhận thời gian chờ dùng cho lần kiểm tra này.",
-  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "Đã lưu hồ sơ nhưng máy chủ chưa xác nhận thời gian chờ. Hãy kiểm tra phiên bản máy chủ rồi lưu lại thời gian chờ."
+  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "Đã lưu hồ sơ nhưng máy chủ chưa xác nhận thời gian chờ. Hãy kiểm tra phiên bản máy chủ rồi lưu lại thời gian chờ.",
+  "Archive vulnerability": "Lưu trữ lỗ hổng",
+  "Archive this vulnerability?": "Lưu trữ lỗ hổng này?",
+  "\"{name}\" will be hidden from the default findings list. Its evidence is kept; restore it anytime from the Archived view.": "\"{name}\" sẽ bị ẩn khỏi danh sách phát hiện mặc định. Bằng chứng được giữ lại; bạn có thể khôi phục bất cứ lúc nào từ mục Đã lưu trữ.",
+  "Vulnerability archived": "Đã lưu trữ lỗ hổng",
+  "Restore this vulnerability": "Khôi phục lỗ hổng này",
+  "Vulnerability restored": "Đã khôi phục lỗ hổng"
 }

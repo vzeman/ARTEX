@@ -2997,5 +2997,11 @@
   "Profile saved. The timeout was updated in another session.": "Profil tersimpan. Batas waktu diperbarui di sesi lain.",
   "Test saved profile": "Uji profil tersimpan",
   "Connected, but the server did not confirm the timeout used for this test.": "Terhubung, tetapi server tidak mengonfirmasi batas waktu yang digunakan untuk pengujian ini.",
-  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "Profil tersimpan, tetapi server belum mengonfirmasi batas waktu. Periksa versi server lalu simpan kembali batas waktu."
+  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "Profil tersimpan, tetapi server belum mengonfirmasi batas waktu. Periksa versi server lalu simpan kembali batas waktu.",
+  "Archive vulnerability": "Arsipkan kerentanan",
+  "Archive this vulnerability?": "Arsipkan kerentanan ini?",
+  "\"{name}\" will be hidden from the default findings list. Its evidence is kept; restore it anytime from the Archived view.": "\"{name}\" akan disembunyikan dari daftar temuan default. Buktinya tetap disimpan; pulihkan kapan saja dari tampilan Diarsipkan.",
+  "Vulnerability archived": "Kerentanan diarsipkan",
+  "Restore this vulnerability": "Pulihkan kerentanan ini",
+  "Vulnerability restored": "Kerentanan dipulihkan"
 }

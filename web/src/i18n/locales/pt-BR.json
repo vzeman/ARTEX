@@ -2997,5 +2997,11 @@
   "Profile saved. The timeout was updated in another session.": "Perfil salvo. O tempo limite foi atualizado em outra sessão.",
   "Test saved profile": "Testar perfil salvo",
   "Connected, but the server did not confirm the timeout used for this test.": "Conexão estabelecida, mas o servidor não confirmou o tempo limite usado neste teste.",
-  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "O perfil foi salvo, mas o servidor não confirmou o tempo limite. Verifique a versão do servidor e salve o tempo limite novamente."
+  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "O perfil foi salvo, mas o servidor não confirmou o tempo limite. Verifique a versão do servidor e salve o tempo limite novamente.",
+  "Archive vulnerability": "Arquivar vulnerabilidade",
+  "Archive this vulnerability?": "Arquivar esta vulnerabilidade?",
+  "\"{name}\" will be hidden from the default findings list. Its evidence is kept; restore it anytime from the Archived view.": "\"{name}\" ficará oculto na lista padrão de constatações. As evidências são mantidas; restaure-o a qualquer momento na visualização Arquivadas.",
+  "Vulnerability archived": "Vulnerabilidade arquivada",
+  "Restore this vulnerability": "Restaurar esta vulnerabilidade",
+  "Vulnerability restored": "Vulnerabilidade restaurada"
 }

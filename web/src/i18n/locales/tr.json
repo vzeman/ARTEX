@@ -2997,5 +2997,11 @@
   "Profile saved. The timeout was updated in another session.": "Profil kaydedildi. Zaman aşımı başka bir oturumda güncellendi.",
   "Test saved profile": "Kayıtlı profili test et",
   "Connected, but the server did not confirm the timeout used for this test.": "Bağlantı kuruldu ancak sunucu bu testte kullanılan zaman aşımı süresini doğrulamadı.",
-  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "Profil kaydedildi ancak sunucu zaman aşımını doğrulamadı. Sunucu sürümünü kontrol edip zaman aşımını yeniden kaydedin."
+  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "Profil kaydedildi ancak sunucu zaman aşımını doğrulamadı. Sunucu sürümünü kontrol edip zaman aşımını yeniden kaydedin.",
+  "Archive vulnerability": "Zafiyeti arşivle",
+  "Archive this vulnerability?": "Bu zafiyet arşivlensin mi?",
+  "\"{name}\" will be hidden from the default findings list. Its evidence is kept; restore it anytime from the Archived view.": "\"{name}\" varsayılan bulgu listesinden gizlenecek. Kanıtları korunur; Arşivlenenler görünümünden istediğiniz zaman geri yükleyebilirsiniz.",
+  "Vulnerability archived": "Zafiyet arşivlendi",
+  "Restore this vulnerability": "Bu zafiyeti geri yükle",
+  "Vulnerability restored": "Zafiyet geri yüklendi"
 }
