@@ -19,8 +19,9 @@ func (l *targetList) scanCommand(command string) {
 
 // commandOptionSet describes which options of one program take a value and
 // which of those values are request body data. Values of non-data options stay
-// in the scanned text: a header, proxy, URL option and similar value can name
-// an address the call reaches. Data values are blanked.
+// in the scanned text: a Host header, proxy, URL option and similar value can
+// name an address the call reaches. Data values are blanked, and so are the
+// values of headers that only claim where a request came from.
 type commandOptionSet struct {
 	shortFlags map[byte]bool
 	shortArgs  map[byte]bool
@@ -28,7 +29,14 @@ type commandOptionSet struct {
 	longFlags  map[string]bool
 	longArgs   map[string]bool
 	longData   map[string]bool
+	// shortOrigin and longOrigin are the options, also listed among the args,
+	// whose value is skipped when the function proves it only claims where the
+	// request came from (see nonRoutingHeaders).
+	shortOrigin map[byte]func(string) bool
+	longOrigin  map[string]func(string) bool
 }
+
+var longOriginOptions = map[string]func(string) bool{"header": nonRoutingHeaderValue, "referer": oneHeaderLine}
 
 func byteSet(chars string) map[byte]bool {
 	out := make(map[byte]bool, len(chars))
@@ -71,7 +79,9 @@ var curlOptions = commandOptionSet{
 		"sasl-authzid service-name hostpubmd5 pubkey crlfile cert-type key-type engine egd-file random-file " +
 		"ftp-account ftp-alternative-to-user ftp-method ftp-port quote telnet-option local-port " +
 		"happy-eyeballs-timeout-ms keepalive-time"),
-	longData: nameSet("data data-ascii data-binary data-raw data-urlencode json url-query form form-string"),
+	longData:    nameSet("data data-ascii data-binary data-raw data-urlencode json url-query form form-string"),
+	shortOrigin: map[byte]func(string) bool{'H': nonRoutingHeaderValue, 'e': oneHeaderLine},
+	longOrigin:  longOriginOptions,
 }
 
 var wgetOptions = commandOptionSet{
@@ -93,7 +103,8 @@ var wgetOptions = commandOptionSet{
 		"user password restrict-file-names secure-protocol ca-directory crl-file random-file egd-file " +
 		"warc-file warc-header warc-max-size warc-dedup rejected-log local-encoding remote-encoding " +
 		"hsts-file compression report-speed cut-dirs reject-regex accept-regex regex-type"),
-	longData: nameSet("post-data post-file body-data body-file"),
+	longData:   nameSet("post-data post-file body-data body-file"),
+	longOrigin: longOriginOptions,
 }
 
 // scanCurlOrWget reads one simple curl or wget command and reports whether the
@@ -126,8 +137,9 @@ func (l *targetList) scanCurlOrWget(command string) bool {
 			filtered[i] = ' '
 		}
 	}
-	skipData := false   // next word is the value of a data option: blank it
-	consumeArg := false // next word is the value of a non-data option: scan it
+	skipData := false            // next word is the value of a data option: blank it
+	consumeArg := false          // next word is the value of a non-data option: scan it
+	var origin func(string) bool // proves that value only claims an origin: blank it
 	optionsDone := false
 	for _, w := range words[1:] {
 		if skipData {
@@ -144,7 +156,10 @@ func (l *targetList) scanCurlOrWget(command string) bool {
 			if !w.Literal {
 				return false
 			}
-			consumeArg = false
+			if origin != nil && origin(w.Value) {
+				blank(w)
+			}
+			consumeArg, origin = false, nil
 			continue
 		}
 		if !w.Literal {
@@ -161,7 +176,7 @@ func (l *targetList) scanCurlOrWget(command string) bool {
 			continue
 		}
 		if strings.HasPrefix(w.Value, "--") {
-			name, _, hasValue := strings.Cut(w.Value[2:], "=")
+			name, value, hasValue := strings.Cut(w.Value[2:], "=")
 			switch {
 			case opts.longData[name]:
 				blank(w)
@@ -169,8 +184,10 @@ func (l *targetList) scanCurlOrWget(command string) bool {
 					skipData = true
 				}
 			case opts.longArgs[name]:
-				if !hasValue {
-					consumeArg = true
+				if proves := opts.longOrigin[name]; !hasValue {
+					consumeArg, origin = true, proves
+				} else if proves != nil && proves(value) {
+					blank(w)
 				}
 			case opts.longFlags[name]:
 				if hasValue {
@@ -197,8 +214,10 @@ func (l *targetList) scanCurlOrWget(command string) bool {
 				}
 				i = len(cluster)
 			case opts.shortArgs[c]:
-				if i == len(cluster)-1 {
-					consumeArg = true
+				if proves := opts.shortOrigin[c]; i == len(cluster)-1 {
+					consumeArg, origin = true, proves
+				} else if proves != nil && proves(cluster[i+1:]) {
+					blank(w)
 				}
 				i = len(cluster)
 			case opts.shortFlags[c]:
