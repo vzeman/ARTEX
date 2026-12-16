@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -1691,8 +1692,97 @@ func (b *DockerBackend) containerAddr(ctx context.Context, id, netName string) s
 	return info.NetworkSettings.Networks[netName].IPAddress
 }
 
+// ensureExecWorkdir creates req.Workdir inside the worker before the real exec
+// runs. Per-intent directories under /workspace are created lazily: nothing
+// else in the exec path makes them, so Docker would fail the exec create with
+// an OCI chdir error when the directory is missing. A failed mkdir fails the
+// exec closed instead of letting the real command run in the wrong directory.
+//
+// The workdir is cleaned with POSIX path rules before the prefix check, so a
+// traversal path such as /workspace/../tmp/foo cannot slip past a raw prefix
+// match and get created outside /workspace. Anything that cleans to a path
+// outside /workspace is rejected outright: ValidateExecRequest already
+// refuses such workdirs at the runner door, so no legitimate caller passes
+// one, and rejecting here keeps this helper fail-closed on its own. An empty
+// workdir and /workspace itself need no mkdir and are skipped.
+func (b *DockerBackend) ensureExecWorkdir(ctx context.Context, workerID, workdir string) error {
+	if workdir == "" {
+		return nil
+	}
+	clean := path.Clean(workdir)
+	if clean == "/workspace" {
+		return nil
+	}
+	if !strings.HasPrefix(clean, "/workspace/") {
+		return fmt.Errorf("workdir %q is outside /workspace", workdir)
+	}
+	workdir = clean
+	mctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	createResp, err := b.dockerDo(mctx, http.MethodPost, "/containers/"+url.PathEscape(workerID)+"/exec", map[string]any{
+		"AttachStdout": true,
+		"AttachStderr": true,
+		"Tty":          false,
+		"User":         fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
+		"WorkingDir":   "/workspace",
+		"Cmd":          []string{"mkdir", "-p", "--", workdir},
+	})
+	if err != nil {
+		return fmt.Errorf("create workdir exec for %s: %w", workdir, err)
+	}
+	defer createResp.Body.Close()
+	if createResp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(createResp.Body, 4096))
+		return fmt.Errorf("create workdir exec for %s: HTTP %d: %s", workdir, createResp.StatusCode, string(raw))
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		return fmt.Errorf("create workdir exec for %s: %w", workdir, err)
+	}
+	startResp, err := b.dockerDo(mctx, http.MethodPost, "/exec/"+url.PathEscape(created.ID)+"/start", map[string]any{
+		"Detach": false,
+		"Tty":    false,
+	})
+	if err != nil {
+		return fmt.Errorf("start workdir exec for %s: %w", workdir, err)
+	}
+	_, _ = io.Copy(io.Discard, startResp.Body)
+	startResp.Body.Close()
+	if startResp.StatusCode >= 300 {
+		return fmt.Errorf("start workdir exec for %s: HTTP %d", workdir, startResp.StatusCode)
+	}
+	inspectResp, err := b.dockerDo(mctx, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
+	if err != nil {
+		return fmt.Errorf("inspect workdir exec for %s: %w", workdir, err)
+	}
+	defer inspectResp.Body.Close()
+	if inspectResp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(inspectResp.Body, 4096))
+		return fmt.Errorf("inspect workdir exec for %s: HTTP %d: %s", workdir, inspectResp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var ins struct {
+		ExitCode *int `json:"ExitCode"`
+	}
+	if err := json.NewDecoder(inspectResp.Body).Decode(&ins); err != nil {
+		return fmt.Errorf("inspect workdir exec for %s: %w", workdir, err)
+	}
+	if ins.ExitCode == nil || *ins.ExitCode != 0 {
+		code := -1
+		if ins.ExitCode != nil {
+			code = *ins.ExitCode
+		}
+		return fmt.Errorf("mkdir -p -- %s exited %d", workdir, code)
+	}
+	return nil
+}
+
 func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req ExecRequest, cleanup func(context.Context) error) (ExecResponse, error) {
 	start := time.Now()
+	if err := b.ensureExecWorkdir(ctx, workerID, req.Workdir); err != nil {
+		return ExecResponse{}, err
+	}
 	// Wrap argv with artex-exec-wrap so every exec gets its own process group,
 	// enforces timeout_ms (SIGTERM group -> 5s -> SIGKILL -> exit 124) without
 	// relying on any agent-writable state.
