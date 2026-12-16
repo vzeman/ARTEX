@@ -1049,3 +1049,33 @@ func TestSeedDefaultInterceptRulesV8FreshInstall(t *testing.T) {
 		t.Errorf("v8 recreated a deleted rule: %d rows", n)
 	}
 }
+
+// The v9 seed rewrites the v7 install rule and leaves an edited row alone.
+func TestSeedDefaultInterceptRulesV9RewritesOnlyTheV7Pattern(t *testing.T) {
+	d := openTargetDB(t)
+	const name = "[built-in] Install from a target path or index"
+	run := func(stored string) string {
+		t.Helper()
+		if _, err := d.Exec(`UPDATE intercept_rules SET pattern=$1 WHERE name=$2`, stored, name); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Exec(`DELETE FROM settings WHERE key='intercept_default_rules_v9'`); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.seedDefaultInterceptRulesV9(); err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		if err := d.QueryRow(`SELECT pattern FROM intercept_rules WHERE name=$1`, name).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	t.Cleanup(func() { run(artifactPackageInstallPattern) })
+	if got := run(artifactPackageInstallPatternV7); got != artifactPackageInstallPattern {
+		t.Errorf("v7 pattern not rewritten: %q", got)
+	}
+	if got := run("operator-edit"); got != "operator-edit" {
+		t.Errorf("edited rule changed to %q", got)
+	}
+}

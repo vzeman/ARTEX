@@ -43,8 +43,27 @@ var artifactPythonStartupPattern = artifactLoaderPattern(
 )
 
 // Installing from the target: a local path, a git URL, or an index that is not
-// the default. -I (--ignore-installed) is not an index flag.
+// the default. -I (--ignore-installed) is not an index flag. ~ counts as a home
+// path only where a path starts, so pip's compatible-release operator
+// (package~=2.31) does not ask. The pattern sees the command with its JSON
+// escapes, so one backslash in the command is two here.
+//
+// The paths in the second group need a delimiter before them, and the match
+// stays inside the install command: a full stop in a later echo or a log file
+// behind > is not a package. The first group has no such limit, because a
+// quoted version specifier ("x>1") can stand before the path. JSON may write >
+// and & as \u003e and \u0026, so a \u escape ends the second group too.
 var artifactPackageInstallPattern = artifactLoaderPattern(
+	`(?:` +
+		`(?:\\[nrt]|\b)pip3?\s+install\b(?:` +
+		`.{0,240}?(?:\./|\.\.\\|git\+|file:|[\s"'=\\]~(?:[a-z0-9_.-]*/|[\s"'\\]|$)|(?-i:(?:--index-url|--extra-index-url|--find-links|(?:^|[\s\\])-i(?:[\s=]|https?://))))|` +
+		`(?:[^;&|>\\]|\\[^u]){0,240}?[\s"'](?:\.{1,2}(?:[\s"'\\\[#;&|]|$)|[a-z]:\\\\|/(?:workspace|tmp|home|root|mnt|srv|app)/))|` +
+		`(?:\\[nrt]|\b)npm\s+ci\b|(?:\\[nrt]|\b)npm\s+install\b.{0,120}?(?-i:--registry\b)` +
+		`)`,
+)
+
+// artifactPackageInstallPatternV7 is the pattern v7 stored.
+var artifactPackageInstallPatternV7 = artifactLoaderPattern(
 	`(?:` +
 		`(?:\\[nrt]|\b)pip3?\s+install\b.{0,240}?(?:\./|\.\.\\|git\+|~/?|(?-i:(?:--index-url|--extra-index-url|--find-links|(?:^|[\s\\])-i(?:[\s=]|https?://))))|` +
 		`(?:\\[nrt]|\b)npm\s+ci\b|(?:\\[nrt]|\b)npm\s+install\b.{0,120}?(?-i:--registry\b)` +
@@ -93,4 +112,20 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		}
 	}
 	return d.SetSetting("intercept_default_rules_v7", "done")
+}
+
+// seedDefaultInterceptRulesV9 rewrites the v7 install rule in place: pip's ~=
+// operator no longer asks, and more spellings of a local path do. A row the
+// operator edited no longer equals the v7 seed and is left alone; a deleted row
+// is not recreated. Fresh installs get the current pattern from v7.
+func (d *DB) seedDefaultInterceptRulesV9() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v9"); v == "done" {
+		return nil
+	}
+	const name = "[built-in] Install from a target path or index"
+	if _, err := d.Exec(`UPDATE intercept_rules SET pattern=$1 WHERE name=$2 AND pattern=$3`,
+		artifactPackageInstallPattern, name, artifactPackageInstallPatternV7); err != nil {
+		return fmt.Errorf("rule %q: %w", name, err)
+	}
+	return d.SetSetting("intercept_default_rules_v9", "done")
 }
