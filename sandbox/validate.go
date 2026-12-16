@@ -321,10 +321,15 @@ func validateCapture(c *ExecCapture) error {
 	}) {
 		return fmt.Errorf("%w: capture token is empty or not 1 to %d characters of [A-Za-z0-9_-]", ErrBadRequest, MaxCaptureTokenBytes)
 	}
-	if len(c.CACertPEM) > MaxCaptureCAPEMBytes {
+	return validateCaptureCA(c.CACertPEM)
+}
+
+// validateCaptureCA accepts PEM CA certificates only: no key, no leaf, no other text.
+func validateCaptureCA(caPEM string) error {
+	if len(caPEM) > MaxCaptureCAPEMBytes {
 		return fmt.Errorf("%w: capture CA exceeds %d bytes", ErrBadRequest, MaxCaptureCAPEMBytes)
 	}
-	rest := []byte(c.CACertPEM)
+	rest := []byte(caPEM)
 	n := 0
 	for {
 		var block *pem.Block

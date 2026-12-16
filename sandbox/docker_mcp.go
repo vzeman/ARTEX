@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -115,6 +117,35 @@ func mcpContainerEnv(proxy string) []string {
 	}
 	return append(env, "NO_PROXY=localhost,127.0.0.1", "no_proxy=localhost,127.0.0.1")
 }
+
+// mcpCaptureCA returns the recording CA that the task's MCP containers must
+// trust, or "" while capture is off or not chained. A CA file left over from an
+// earlier capture is ignored: without the recording proxy in the path nothing
+// is re-signed. The file must be a regular file that holds certificates only;
+// a link or a private key is refused.
+// Caller holds cleanupMu.
+func (b *DockerBackend) mcpCaptureCA(tc *taskContainers) (string, error) {
+	if b.cfg.CaptureUpstream == "" || !tc.capture {
+		return "", nil
+	}
+	path := filepath.Join(b.localCaptureDir(tc.taskID), captureCAFile)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("capture CA of task %s: %w", tc.taskID, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() > MaxCaptureCAPEMBytes {
+		return "", fmt.Errorf("capture CA of task %s is not a regular certificate file", tc.taskID)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("capture CA of task %s: %w", tc.taskID, err)
+	}
+	if err := validateCaptureCA(string(raw)); err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
 func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name string, m *mcpContainer, p MCPProfile, epoch uint64) (string, error) {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
@@ -128,7 +159,17 @@ func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name 
 		return "", err
 	}
 	config, _ := json.Marshal(p)
-	fingerprint := fmt.Sprintf("%x", sha256.Sum256(config))
+	captureCA, err := b.mcpCaptureCA(tc)
+	if err != nil {
+		return "", err
+	}
+	// The CA is part of the identity: turning capture on or off, or a new CA,
+	// replaces the container. Without capture the fingerprint is the profile's.
+	identity := config
+	if captureCA != "" {
+		identity = append(append(append([]byte{}, config...), '\n'), captureCA...)
+	}
+	fingerprint := fmt.Sprintf("%x", sha256.Sum256(identity))
 	if m.id != "" {
 		if m.fingerprint == fingerprint && b.startContainer(ctx, m.id) == nil {
 			return m.id, nil
@@ -160,6 +201,19 @@ func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name 
 	}
 	if err := b.mountData(ctx, hostCfg, workspaceRoot, tc.taskID, "/workspace", false); err != nil {
 		return "", err
+	}
+	if captureCA != "" {
+		auditRoot, err := b.auditDataRoot(ctx)
+		if err != nil {
+			return "", err
+		}
+		if err := b.mountData(ctx, hostCfg, auditRoot, filepath.Join(captureDirName, tc.taskID), WorkerCaptureDir, true); err != nil {
+			return "", err
+		}
+		// Chromium reads none of these: the bridge adds the CA to its NSS store.
+		for _, name := range captureEnvNames {
+			env = append(env, name+"="+MCPCaptureCAPath)
+		}
 	}
 	id, err := b.createContainer(ctx, containerName, map[string]any{
 		"Image": p.Image, "User": "10001:10001", "WorkingDir": "/workspace", "Env": env,
