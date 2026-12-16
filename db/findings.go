@@ -886,22 +886,27 @@ type FindingDeleteBatchResult struct {
 // exploration nodes in one transaction. Missing ids are reported per id; any
 // database error rolls back the whole batch.
 func (d *DB) DeleteFindings(ctx context.Context, ids []int64) ([]FindingDeleteBatchResult, error) {
-	// Lock rows in one global order so two overlapping batches cannot deadlock.
-	ids = slices.Clone(ids)
-	slices.Sort(ids)
-	out := make([]FindingDeleteBatchResult, 0, len(ids))
+	// Lock rows in one global order so two overlapping batches cannot deadlock,
+	// and report in the order the caller asked.
+	ordered := slices.Clone(ids)
+	slices.Sort(ordered)
+	found := make(map[int64]bool, len(ids))
 	err := d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		for _, id := range ids {
+		for _, id := range ordered {
 			n, err := deleteFindingTx(tx, id)
 			if err != nil {
 				return err
 			}
-			out = append(out, FindingDeleteBatchResult{ID: id, Found: n == 1})
+			found[id] = found[id] || n == 1
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	out := make([]FindingDeleteBatchResult, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, FindingDeleteBatchResult{ID: id, Found: found[id]})
 	}
 	return out, nil
 }

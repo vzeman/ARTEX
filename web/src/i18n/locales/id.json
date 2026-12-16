@@ -3087,5 +3087,6 @@
   "Type the new URL: the stored one is never shown.": "Ketik URL baru: yang tersimpan tidak pernah ditampilkan.",
   "Routing unknown: the settings could not be read again after the last proxy change.": "Perutean tidak diketahui: pengaturan tidak dapat dibaca ulang setelah perubahan proksi terakhir.",
   "Which proxy pool entry is active is unknown. Press Refresh first.": "Entri kumpulan proksi yang aktif tidak diketahui. Tekan Segarkan dahulu.",
-  "Which entry is active is unknown: the proxy state could not be read again after the last change. Activate, enable, edit and delete are paused until Refresh succeeds.": "Entri yang aktif tidak diketahui: status proksi tidak dapat dibaca ulang setelah perubahan terakhir. Aktivasi, pengaktifan, pengeditan, dan penghapusan dijeda sampai Segarkan berhasil."
+  "Which entry is active is unknown: the proxy state could not be read again after the last change. Activate, enable, edit and delete are paused until Refresh succeeds.": "Entri yang aktif tidak diketahui: status proksi tidak dapat dibaca ulang setelah perubahan terakhir. Aktivasi, pengaktifan, pengeditan, dan penghapusan dijeda sampai Segarkan berhasil.",
+  "target-supplied": "dari target"
 }
