@@ -1877,6 +1877,9 @@ func (b *DockerBackend) ensureWorkerStarted(ctx context.Context, tc *taskContain
 	return nil
 }
 
+// slowPrepare is the container preparation time from which the runner logs it.
+const slowPrepare = 10 * time.Second
+
 // Exec runs req.Argv directly inside the task's worker container via /usr/local/bin/artex-exec-wrap
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
@@ -1891,9 +1894,13 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	if capture {
 		state.token = req.Capture.Token
 	}
+	prepareStart := time.Now()
 	tc, err := b.ensureTaskCapture(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, state)
-	if err != nil {
-		return ExecResponse{}, err
+	if elapsed := time.Since(prepareStart).Round(100 * time.Millisecond); err != nil {
+		// Name the phase: on a slow engine this is container start, not the command.
+		return ExecResponse{}, fmt.Errorf("prepare task containers (after %s, worker image %s): %w", elapsed, b.cfg.WorkerImage, err)
+	} else if elapsed > slowPrepare {
+		log.Printf("[runner] task %s: preparing the task containers took %s", taskID, elapsed)
 	}
 	tc.cleanupMu.Lock()
 	workerID := tc.workerID

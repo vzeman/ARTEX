@@ -581,6 +581,9 @@ func (t *ToolSet) overviewTaskFields(ctx context.Context) map[string]any {
 	return out
 }
 
+// overviewTaskAssets bounds coverage.task_assets in the planner's overview.
+const overviewTaskAssets = 50
+
 func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[string]any {
 	out := t.overviewTaskFields(ctx)
 	if ready, err := t.ts.CountReadyIntents(); err == nil {
@@ -873,6 +876,15 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 				// round, of limited value to planning decisions); query concrete hosts via
 				// list_assets on demand.
 				m["host_count"] = len(hosts)
+			}
+			// Real asset ids for add_intent: without them a model numbers assets
+			// itself (1, 2, 3, ...) and every intent is refused. Workers do not
+			// create intents from this overview.
+			if planning {
+				if assets, total, err := t.as.TaskLinkedAssetsForOverview(t.taskID, overviewTaskAssets); err == nil && total > 0 {
+					m["task_assets"] = assets
+					m["task_assets_total"] = total
+				}
 			}
 			if len(m) > 0 {
 				out["coverage"] = m
@@ -1559,7 +1571,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 		obj(map[string]any{
 			"intents":        map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
 			"summary":        str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
-			"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
+			"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from coverage.task_assets in graph_overview or from list_assets, not exploration node ids, and never invented numbers): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
 			"not_before":     str("Optional RFC3339 time; do not execute this intent before it is due."),
 			"parent_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new recon direction (it is automatically attached to the task's origin fact)."},
 			"priority":       intp("priority 0-10, default 5"),

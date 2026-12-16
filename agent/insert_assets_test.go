@@ -168,13 +168,13 @@ func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 
 	ts := NewToolSet(nil, "")
 	ts.SetAssetStore(d.Assets(), d.Companies())
-	defer d.Exec(`DELETE FROM assets WHERE url='https://tech-test.example.com' OR domain IN ('tech-test.example.com','example.com') OR ip='3.4.5.6'`)
+	defer d.Exec(`DELETE FROM assets WHERE url='https://tech-test.example.test' OR domain IN ('tech-test.example.test','example.com') OR ip='3.4.5.6'`)
 
 	out := callInsertAssets(t, ts, map[string]any{
 		"assets": []any{
 			map[string]any{
 				"type":         "service",
-				"url":          "https://tech-test.example.com",
+				"url":          "https://tech-test.example.test",
 				"service_ip":   "3.4.5.6",
 				"technologies": []string{"Nginx", "Vue.js", "Cloudflare"},
 				"status_code":  200,
@@ -190,7 +190,7 @@ func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 
 	// technologies should be stored
 	var techCnt int
-	d.QueryRow(`SELECT array_length(technologies,1) FROM assets WHERE url='https://tech-test.example.com'`).Scan(&techCnt)
+	d.QueryRow(`SELECT array_length(technologies,1) FROM assets WHERE url='https://tech-test.example.test'`).Scan(&techCnt)
 	if techCnt != 3 {
 		t.Errorf("technologies: want 3, got %d", techCnt)
 	}
@@ -202,7 +202,7 @@ func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 	}
 	var found *db.Asset
 	for _, a := range assets {
-		if a.URL == "https://tech-test.example.com" {
+		if a.URL == "https://tech-test.example.test" {
 			found = a
 			break
 		}
@@ -226,7 +226,7 @@ func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 	json.Unmarshal(bdRaw, &bd)
 	hasDomain := false
 	for _, dom := range bd {
-		if dom == "tech-test.example.com" {
+		if dom == "tech-test.example.test" {
 			hasDomain = true
 		}
 	}

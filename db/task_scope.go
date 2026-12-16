@@ -215,6 +215,59 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	return s.addScopeInternal(taskID, kind, value, reason, source, false)
 }
 
+// IsDocumentationDomain reports whether domain is, or is under, a name that RFC
+// 2606 reserves for documentation: example.com, example.net, example.org. The
+// reserved top-level domains (.test, .example, .localhost, .invalid) are not
+// listed: labs use them for real targets.
+func IsDocumentationDomain(domain string) bool {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	for _, name := range []string{"example.com", "example.net", "example.org"} {
+		if d == name || strings.HasSuffix(d, "."+name) {
+			return true
+		}
+	}
+	return false
+}
+
+// UndeclaredDocumentationDomain returns the first of domains that is a
+// documentation name no operator-approved scope row of the task covers, or "".
+// A model copies such names from its examples (#1528, #1583); as assets or scope
+// they turn into targets that do not exist. An operator who tests against one
+// declares it as scope.
+func (s *AssetStore) UndeclaredDocumentationDomain(taskID int64, domains []string) (string, error) {
+	var approved []TaskScope
+	loaded := false
+	for _, raw := range domains {
+		d := DomainKey(stripHostPort(raw))
+		if !IsDocumentationDomain(d) {
+			continue
+		}
+		if !loaded && taskID > 0 {
+			rows, err := s.ListTaskScope(taskID)
+			if err != nil {
+				return "", err
+			}
+			for _, r := range rows {
+				if r.ApprovedByOperator {
+					approved = append(approved, r)
+				}
+			}
+			loaded = true
+		}
+		covered := false
+		for _, r := range approved {
+			if r.Domain != "" && (d == r.Domain || (r.Kind != "exact_host" && strings.HasSuffix(d, "."+r.Domain))) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return d, nil
+		}
+	}
+	return "", nil
+}
+
 func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source string, approvedByOperator bool) (TaskScope, error) {
 	if source == "" {
 		source = "agent"

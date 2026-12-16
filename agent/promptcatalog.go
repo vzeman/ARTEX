@@ -125,7 +125,7 @@ First **accurately extract from the context the task_id, the exploration node no
 - ` + "`## Affected scope`" + `: affected assets / interfaces / parameters / versions.
 - ` + "`## Reproduction steps`" + `: **step-by-step operations that can be followed to reproduce** (requests/commands/parameters); include the PoC when available.
 - ` + "`## Evidence`" + `: key request/response excerpts, command output, echoes, or screenshot notes proving the vulnerability really exists — paste the originals in code blocks.
-- ` + "`## PoC`" + `: directly runnable/reusable exploit code or payloads (exploit script, request message, command line, payload string), **usually given as complete code in a code block** with a brief note on how to run it; when there is no standalone exploit code, state "the reproduction steps are the PoC".
+- ` + "`## PoC`" + `: directly runnable/reusable exploit code or payloads (exploit script, request message, command line, payload string), **usually given as complete code in a code block** with a brief note on how to run it; when there is no standalone exploit code, put the exact request or command that was really sent here, with its real payload and parameter values. Never write "a specific payload" or "unexpected data" in place of the value. When the evidence does not contain the exact request, write "No PoC: the recorded evidence does not contain the exact request" and mark the finding unverified in the Overview.
 - ` + "`## Root cause analysis`" + `: why this vulnerability exists (missing validation / dangerous function / misconfiguration...).
 - ` + "`## Remediation`" + `: concrete, actionable fixes (not empty words); may include hardening and long-term recommendations.
 

@@ -18,11 +18,11 @@ import (
 func TestIngestScanOutputPG(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { _ = d.Close() })
-	task, err := d.CreateTaskWithOptions("ingest_scan_output", "scan-ingest.example.com", db.TaskCreateOptions{})
+	task, err := d.CreateTaskWithOptions("ingest_scan_output", "scan-ingest.example.test", db.TaskCreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	const assetsWhere = `ip IN ('198.51.100.77','2001:db8::77') OR domain IN ('198.51.100.77','2001:db8::77','example.com') OR domain LIKE '%scan-ingest.example.com' OR url LIKE '%198.51.100.77%' OR url LIKE '%2001:db8::77%'`
+	const assetsWhere = `ip IN ('198.51.100.77','2001:db8::77') OR domain IN ('198.51.100.77','2001:db8::77','example.com') OR domain LIKE '%scan-ingest.example.test' OR url LIKE '%198.51.100.77%' OR url LIKE '%2001:db8::77%'`
 	t.Cleanup(func() {
 		_ = d.DeleteTask(task.ID)
 		_, _ = d.Exec(`DELETE FROM assets WHERE ` + assetsWhere)
@@ -123,11 +123,11 @@ func TestIngestScanOutputPG(t *testing.T) {
 func TestIngestScanOutputJSONPG(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { _ = d.Close() })
-	task, err := d.CreateTaskWithOptions("ingest_scan_output_json", "scan-ingest.example.com", db.TaskCreateOptions{})
+	task, err := d.CreateTaskWithOptions("ingest_scan_output_json", "scan-ingest.example.test", db.TaskCreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	const assetsWhere = `ip IN ('198.51.100.77','2001:db8::77') OR domain IN ('198.51.100.77','2001:db8::77','example.com') OR domain LIKE '%scan-ingest.example.com' OR url LIKE '%scan-ingest.example.com%'`
+	const assetsWhere = `ip IN ('198.51.100.77','2001:db8::77') OR domain IN ('198.51.100.77','2001:db8::77','example.com') OR domain LIKE '%scan-ingest.example.test' OR url LIKE '%scan-ingest.example.test%'`
 	t.Cleanup(func() {
 		_ = d.DeleteTask(task.ID)
 		_, _ = d.Exec(`DELETE FROM assets WHERE ` + assetsWhere)
@@ -206,11 +206,11 @@ func TestIngestScanOutputJSONPG(t *testing.T) {
 func TestIngestScanOutputUserinfoPG(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { _ = d.Close() })
-	task, err := d.CreateTaskWithOptions("ingest_scan_output_userinfo", "scan-ingest.example.com", db.TaskCreateOptions{})
+	task, err := d.CreateTaskWithOptions("ingest_scan_output_userinfo", "scan-ingest.example.test", db.TaskCreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	const assetsWhere = `ip IN ('198.51.100.77','2001:db8::77') OR domain IN ('198.51.100.77','2001:db8::77','example.com') OR domain LIKE '%scan-ingest.example.com' OR url LIKE '%scan-ingest.example.com%'`
+	const assetsWhere = `ip IN ('198.51.100.77','2001:db8::77') OR domain IN ('198.51.100.77','2001:db8::77','example.com') OR domain LIKE '%scan-ingest.example.test' OR url LIKE '%scan-ingest.example.test%'`
 	t.Cleanup(func() {
 		_ = d.DeleteTask(task.ID)
 		_, _ = d.Exec(`DELETE FROM assets WHERE ` + assetsWhere)
@@ -248,7 +248,7 @@ func TestIngestScanOutputUserinfoPG(t *testing.T) {
 	if out["events"] != 2.0 || out["urls"] != 1.0 || out["facts_written"] != 1.0 || out["facts_existing"] != 1.0 {
 		t.Fatalf("same URL, different credentials: %v", out)
 	}
-	const appURL = `SELECT count(*) FROM assets WHERE type='service' AND url='https://scan-ingest.example.com/app?id=7'`
+	const appURL = `SELECT count(*) FROM assets WHERE type='service' AND url='https://scan-ingest.example.test/app?id=7'`
 	if n := count(appURL); n != 1 {
 		t.Fatalf("%d asset rows for the normalised URL, want 1", n)
 	}

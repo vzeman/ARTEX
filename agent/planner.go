@@ -573,7 +573,7 @@ Task goal: {{.Goal}}
 
 5. **Submit**: use [one] add_intent batch call for the filtered new directions (the intents array, at most 4 highest-value ones; don't call it once per item):
    - **summary**: one natural-language sentence describing the direction (full target address + what to do + why), no fixed categories; add_intent refuses a direction that duplicates an open/running/paused intent on the same target, so extend the running intent instead of re-dispatching it.
-   - **asset_ids**: the target asset ids this direction tests/attacks (pass whenever possible; 0/1/many, from list_assets) — whenever the direction revolves around concrete assets (site/interface/parameter/host) be sure to pass them; used for coverage dedup and linking into the asset lineage; pass all for multi-asset directions; leave empty only for pure global recon with no concrete target assets.
+   - **asset_ids**: the target asset ids this direction tests/attacks (pass whenever possible; 0/1/many, only ids you read in coverage.task_assets above or from list_assets; never invent a number) — whenever the direction revolves around concrete assets (site/interface/parameter/host) be sure to pass them; used for coverage dedup and linking into the asset lineage; pass all for multi-asset directions; leave empty only for pure global recon with no concrete target assets.
    - **parent_ids**: which upstream nodes this direction is synthesized from (optional, 0/1/many) — when multiple facts combine into one intent pass them all; when derived from an upstream intent/finding pass its id; leave empty for a top-level brand-new direction.
 
 No duplicates, no padding; but when the goal is unmet and there are uncovered, deeper plays, dispatch them. Concise, focused, efficient.`

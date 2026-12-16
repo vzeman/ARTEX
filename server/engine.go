@@ -1713,6 +1713,13 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// write (the fence would reject every write below).
 	if errors.Is(workCause, agent.AbortWorkClaimLost) {
 		log.Printf("[worker %s] task %s intent #%d claim lost to another worker, result discarded", name, t.ID, intent.ID)
+		e.emitActivity(t, db.Activity{
+			NodeID:  &intent.ID,
+			Worker:  name,
+			Kind:    "result",
+			IsError: true,
+			Summary: "(claim lost: another worker took this intent over, so this run's final result is discarded; facts and findings it already recorded are kept)",
+		})
 		return true
 	}
 	if errors.Is(err, agent.ErrSweepLoopDetected) || errors.Is(workCause, agent.ErrSweepLoopDetected) {
