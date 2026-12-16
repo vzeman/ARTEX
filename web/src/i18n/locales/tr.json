@@ -2990,5 +2990,12 @@
   "In shadow mode nothing acts on these.": "Gölge modunda bunlara göre hiçbir işlem yapılmaz.",
   "Also allow this target for the task's egress": "Bu hedefe görevin çıkışı için de izin ver",
   "The target was approved, but its egress grant could not be written.": "Hedef onaylandı, ancak çıkış izni yazılamadı.",
-  "Approved, but {count} egress grant(s) could not be written.": "Onaylandı, ancak {count} çıkış izni yazılamadı."
+  "Approved, but {count} egress grant(s) could not be written.": "Onaylandı, ancak {count} çıkış izni yazılamadı.",
+  "Request timeout (seconds)": "İstek zaman aşımı (saniye)",
+  "0 inherits the server settings for response headers and idle reads. A positive value sets each timeout separately to that many seconds (600 = 10 minutes). Use -1 to disable both. Connection tests also have a 30-second cap.": "Yanıt başlıkları ve boşta okuma için sunucu ayarlarını kullanmak üzere 0 girin. Pozitif değer her iki süreyi de saniye olarak belirler (600 = 10 dakika). İki zaman aşımını da kapatmak için -1 girin. Bağlantı testi ayrıca 30 saniye ile sınırlıdır.",
+  "Draft connection succeeded · {latency}ms · {model}": "Taslak bağlantısı başarılı · {latency} ms · {model}",
+  "Profile saved. The timeout was updated in another session.": "Profil kaydedildi. Zaman aşımı başka bir oturumda güncellendi.",
+  "Test saved profile": "Kayıtlı profili test et",
+  "Connected, but the server did not confirm the timeout used for this test.": "Bağlantı kuruldu ancak sunucu bu testte kullanılan zaman aşımı süresini doğrulamadı.",
+  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "Profil kaydedildi ancak sunucu zaman aşımını doğrulamadı. Sunucu sürümünü kontrol edip zaman aşımını yeniden kaydedin."
 }

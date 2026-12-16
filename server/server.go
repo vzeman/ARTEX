@@ -114,6 +114,8 @@ type Server struct {
 
 	readyPG readyCache
 
+	llmReloadMu sync.Mutex // serializes configuration reads through global publication
+
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
@@ -156,10 +158,8 @@ type Server struct {
 	triggerActive map[string]int
 	triggerCfg    map[string]triggerBehavior
 
-	// profChatAgents caches a per-profile ChatAgent (chat page), keyed by profile id.
-	// Built lazily on first use; invalidated when any profile is saved/activated/deleted
-	// so edits take effect.
-	profMu         sync.Mutex
+	// Both caches share provCacheMu and provCacheGen so a profile edit
+	// invalidates the provider and its chat instance together.
 	profChatAgents map[int64]*agent.ChatAgent // per-profile ChatAgent cache (chat page)
 
 	// provByProfile caches ONE provider per LLM profile id so every agent bound or
@@ -502,6 +502,17 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	return cfg, ok
 }
 
+// A connection test with no override uses the saved timeout when available.
+func profileTimeoutSeconds(value *int, stored *db.LLMProfile) int {
+	if value != nil {
+		return db.ClampRequestTimeoutSeconds(*value)
+	}
+	if stored != nil {
+		return stored.RequestTimeoutSeconds
+	}
+	return 0
+}
+
 func configFromProfile(p *db.LLMProfile) (agent.Config, bool) {
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
@@ -512,6 +523,7 @@ func configFromProfile(p *db.LLMProfile) (agent.Config, bool) {
 	}
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
+	cfg.RequestTimeout = time.Duration(db.ClampRequestTimeoutSeconds(p.RequestTimeoutSeconds)) * time.Second
 	cfg.ExtraBody = p.ExtraBody
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.UserAgent = p.UserAgent
@@ -572,20 +584,38 @@ func (s *Server) prepareLegacyLLMProfile(cfg agent.Config) (*db.LLMProfile, erro
 		APIKey: cfg.APIKey, RatePerSecond: cfg.RatePerSecond, RatePerMinute: cfg.RatePerMinute,
 		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
-		MaxTokens: maxTokens, MaxTokensField: maxTokensField, ExtraBody: extraBody, SessionHeaderKey: sessionHeaderKey, UserAgent: userAgent, Options: affinityOptions,
+		MaxTokens: maxTokens, MaxTokensField: maxTokensField, KeepRequestTimeout: true, ExtraBody: extraBody, SessionHeaderKey: sessionHeaderKey, UserAgent: userAgent, Options: affinityOptions,
 		Retry: retry, CustomHeaders: cfg.CustomHeaders, ClearCustomHeaders: clearCustomHeaders,
 	}, nil
+}
+
+func (s *Server) currentLLMConfig() (agent.Config, bool) {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	return s.llmCfg, s.llmOn
+}
+
+func (s *Server) reloadLLM(load func() (agent.Config, bool)) (agent.Config, bool, error) {
+	// Take the snapshot inside the lock. An earlier save can resume after a
+	// later one has committed, so locking only the final assignment is too late.
+	s.llmReloadMu.Lock()
+	defer s.llmReloadMu.Unlock()
+	cfg, ok := load()
+	if !ok {
+		return cfg, false, nil
+	}
+	return cfg, true, s.applyLLM(cfg)
 }
 
 // reapplyActiveProfile hot-reloads the engine from the active DB profile so that
 // saving or activating a profile takes effect without a restart. Best-effort:
 // logs on failure and leaves the running engine untouched.
 func (s *Server) reapplyActiveProfile() {
-	cfg, ok := s.loadLLMConfig()
+	cfg, ok, err := s.reloadLLM(s.loadLLMConfig)
 	if !ok {
 		return
 	}
-	if err := s.applyLLM(cfg); err != nil {
+	if err != nil {
 		log.Printf("[engine] reapply active profile failed: %v", err)
 		return
 	}
@@ -642,9 +672,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
-	s.cfgMu.Lock()
-	s.llmDirect = prov
-	s.cfgMu.Unlock()
+	direct := prov
 	// LLM failover pool (default off): wraps the active profile in a failover chain and switches to the next one automatically when the current is unavailable.
 	// It only affects this "global active profile" path — agent-bound / task-pinned ones go through providerForProfile,
 	// still owning that profile exclusively by default (see poolForBinding). When off or with no alternatives, the original provider is returned and behavior is unchanged.
@@ -671,6 +699,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
 	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
+	s.llmDirect = direct
 	s.llmProv = prov
 	s.llmCfg = cfg
 	s.llmHealthProfileID = healthID
@@ -702,6 +731,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	}
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
+	cfg.RequestTimeout = time.Duration(db.ClampRequestTimeoutSeconds(p.RequestTimeoutSeconds)) * time.Second
 	cfg.ExtraBody = p.ExtraBody
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.UserAgent = p.UserAgent
@@ -825,9 +855,10 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 // chatAgentForProfile returns a ChatAgent built from a specific LLM profile, cached
 // per profile id. Returns nil if the profile is missing or has no API key.
 func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
-	s.profMu.Lock()
+	s.provCacheMu.Lock()
 	cached := s.profChatAgents[id]
-	s.profMu.Unlock()
+	generation := s.provCacheGen
+	s.provCacheMu.Unlock()
 	if cached != nil {
 		return cached
 	}
@@ -843,13 +874,20 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
-	s.profMu.Lock()
-	if ex := s.profChatAgents[id]; ex != nil { // lost the race → keep the winner
-		ca = ex
-	} else {
+	return s.publishProfileChat(id, generation, ca)
+}
+
+func (s *Server) publishProfileChat(id int64, generation uint64, ca *agent.ChatAgent) *agent.ChatAgent {
+	s.provCacheMu.Lock()
+	defer s.provCacheMu.Unlock()
+	if current := s.profChatAgents[id]; current != nil {
+		return current
+	}
+	// An in-flight turn may finish with its original profile, but later turns
+	// must resolve the updated configuration.
+	if generation == s.provCacheGen {
 		s.profChatAgents[id] = ca
 	}
-	s.profMu.Unlock()
 	return ca
 }
 
@@ -857,11 +895,9 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 // save/activate/delete — or an agent's binding change — rebuilds pinned tasks' agents
 // (and re-resolves each agent's bound model) on their next round.
 func (s *Server) invalidateProfileAgents() {
-	s.profMu.Lock()
-	s.profChatAgents = map[int64]*agent.ChatAgent{}
-	s.profMu.Unlock()
 	s.provCacheMu.Lock()
 	s.provCacheGen++
+	s.profChatAgents = map[int64]*agent.ChatAgent{}
 	s.provByProfile = map[int64]*provEntry{}
 	s.provCacheMu.Unlock()
 	s.invalidateTaskAgents()
@@ -1744,12 +1780,12 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	s.invalidateProfileAgents()
 	// Build the runtime provider from the complete persisted configuration.
 	// This also keeps global and profile-bound calls on the same settings.
-	var ok bool
-	if cfg, ok = s.loadLLMConfig(); !ok {
+	cfg, ok, err := s.reloadLLM(s.loadLLMConfig)
+	if !ok {
 		writeErr(w, 500, "saved provider is unavailable")
 		return
 	}
-	if err := s.applyLLM(cfg); err != nil {
+	if err != nil {
 		writeErr(w, 400, "provider init failed: "+err.Error())
 		return
 	}
@@ -1774,11 +1810,12 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		CustomHeaders    string  `json:"custom_headers"`
 		// Which request key carries the output cap (openai format only): "" = max_tokens,
 		// "max_completion_tokens" = the newer key. Omitted (nil) = the stored profile's choice.
-		MaxTokensField      *string `json:"max_tokens_field"`
-		ExtraBody           *string `json:"extra_body"`
-		SessionHeaderMode   *string `json:"session_header_mode"`
-		SessionRecoveryMode *string `json:"session_recovery_mode"`
-		PromptCacheKeyMode  *string `json:"prompt_cache_key_mode"`
+		MaxTokensField        *string `json:"max_tokens_field"`
+		RequestTimeoutSeconds *int    `json:"request_timeout_seconds"`
+		ExtraBody             *string `json:"extra_body"`
+		SessionHeaderMode     *string `json:"session_header_mode"`
+		SessionRecoveryMode   *string `json:"session_recovery_mode"`
+		PromptCacheKeyMode    *string `json:"prompt_cache_key_mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1791,7 +1828,13 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// form left empty from the row first; explicit form values still win.
 	var stored *db.LLMProfile
 	if req.ProfileID != nil {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+		p, err := s.m.pg.ProfileByID(*req.ProfileID)
+		// A saved-profile retest must never fall back to a different profile.
+		if req.Provider == "" && req.Model == "" && (err != nil || p == nil) {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "saved profile unavailable"})
+			return
+		}
+		if err == nil {
 			stored = p
 		}
 	}
@@ -1839,6 +1882,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	if req.Streaming != nil {
 		cfg.Stream = *req.Streaming
 	}
+	cfg.RequestTimeout = time.Duration(profileTimeoutSeconds(req.RequestTimeoutSeconds, stored)) * time.Second
 	// The output-cap key follows the profile as well: OpenAI reasoning models reject
 	// max_tokens with unsupported_parameter, so a profile set to max_completion_tokens
 	// must be tested with that key, or the test 400s while conversations would work.
@@ -1958,6 +2002,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	transport := s.modelTransport(guard, proxyURL)
+	transport.ResponseHeaderTimeout, _ = cfg.ResponseTimeouts()
 	defer transport.CloseIdleConnections()
 	cfg.HTTPTransport = transport
 	cfg.RedirectPolicy = guard
@@ -1972,7 +2017,8 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// Return the model's actual reply so a "passed" test has evidence: you can see it really spoke, not just an HTTP 200.
 	writeJSON(w, 200, map[string]any{
 		"ok": true, "latency_ms": lat.Milliseconds(), "model": cfg.Model, "reply": truncateReply(reply),
-		"policy": func() llmpolicy.Policy { p, _ := cfg.CachePolicy(); return p }(),
+		"request_timeout_seconds": int(cfg.RequestTimeout / time.Second),
+		"policy":                  func() llmpolicy.Policy { p, _ := cfg.CachePolicy(); return p }(),
 	})
 }
 
@@ -4714,14 +4760,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if changed {
 		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
-		s.cfgMu.Lock()
-		cfg, on := s.llmCfg, s.llmOn
-		s.cfgMu.Unlock()
-		if on {
-			if err := s.applyLLM(cfg); err != nil {
-				writeErr(w, 500, err.Error())
-				return
-			}
+		if _, _, err := s.reloadLLM(s.currentLLMConfig); err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
 	}
 	if err := s.m.pg.SetSettingsAtomic(r.Context(), notifications); err != nil {

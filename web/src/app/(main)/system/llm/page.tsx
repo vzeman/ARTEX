@@ -56,6 +56,10 @@ import {
   type ProfileFormat,
   profileAffinityModes,
   profileSheetReducer,
+  profileTimeoutConfirmed,
+  profileTimeoutInput,
+  profileTimeoutSaveStatus,
+  profileTimeoutUpdate,
 } from "./_state/profile-sheet.reducer";
 
 // Renders a translated string, turning <b>…</b> spans into bold elements, so a sentence with emphasis stays one key.
@@ -385,6 +389,7 @@ function profileFormOf(profile: LLMProfile | null): ProfileForm {
     streaming: profile?.streaming ?? true,
     maxTokens: String(profile?.max_tokens ?? 0),
     maxTokensField: fromStore(profile?.max_tokens_field),
+    requestTimeout: profileTimeoutInput(profile),
     ...profileAffinityModes(profile),
     extraBody: profile?.extra_body ?? "{}",
     sessionHeaderKey: profile?.session_header_key ?? "",
@@ -433,6 +438,7 @@ function ProfileSheet({
     streaming,
     maxTokens,
     maxTokensField,
+    requestTimeout,
     extraBody,
     sessionHeaderMode,
     sessionRecoveryMode,
@@ -485,10 +491,13 @@ function ProfileSheet({
     }),
     [open, profileId, format, baseUrl, apiKey, proxy],
   );
+  const timeoutSeconds = Math.min(86400, Math.max(-1, Math.trunc(Number(requestTimeout) || 0)));
   const activeRoute = React.useRef(route.id);
+  const activeTimeout = React.useRef(timeoutSeconds);
   React.useLayoutEffect(() => {
     activeRoute.current = route.id;
-  }, [route]);
+    activeTimeout.current = timeoutSeconds;
+  }, [route, timeoutSeconds]);
 
   // Case-insensitive substring filter, so a provider prefix ("deepseek/") or a
   // fragment ("flash") is enough to narrow a 400-entry list.
@@ -528,7 +537,7 @@ function ProfileSheet({
   }
 
   const testRequest = useMutation({
-    mutationFn: ({ requestExtraBody }: { requestExtraBody: string; revision: symbol }) =>
+    mutationFn: ({ requestExtraBody, timeout }: { requestExtraBody: string; revision: symbol; timeout: number }) =>
       // Test with the thinking parameters the profile would actually run, so a model that does not support the field fails here,
       // not when a task is already running. Pass the profile id: with the Key input left empty, the stored Key is used.
       api.testLLM(
@@ -552,15 +561,23 @@ function ProfileSheet({
           prompt_cache_key_mode: promptCacheKeyMode,
         },
         requestExtraBody,
+        timeout,
       ),
-    onSuccess: (r, { revision }) => {
-      if (revision !== activeRoute.current) return;
+    onSuccess: (r, { revision, timeout }) => {
+      if (revision !== activeRoute.current || timeout !== activeTimeout.current) return;
       // Some providers support inference but not model discovery. Keep that lookup optional.
       if (r.ok && !models.length) loadModels(true);
+      if (r.ok && !profileTimeoutConfirmed(timeout, r.request_timeout_seconds)) {
+        toast.warning(t("Connected, but the server did not confirm the timeout used for this test."));
+        return;
+      }
       // Show the reply too: only when the model demonstrably spoke is this the same as working inside a session.
       if (r.ok)
         toast.success(
-          t("Connected · {latency}ms · {model}", { latency: r.latency_ms ?? "?", model: r.model ?? model }),
+          t("Draft connection succeeded · {latency}ms · {model}", {
+            latency: r.latency_ms ?? "?",
+            model: r.model ?? model,
+          }),
           {
             description: [
               r.reply ? t("Reply: {reply}", { reply: r.reply }) : "",
@@ -579,7 +596,10 @@ function ProfileSheet({
         );
       else toast.error(t("Connection failed: {error}", { error: r.error ?? t("unknown") }));
     },
-    onError: (e) => toast.error(t("Test error: {error}", { error: e.message })),
+    onError: (e, { revision, timeout }) => {
+      if (revision === activeRoute.current && timeout === activeTimeout.current)
+        toast.error(t("Test error: {error}", { error: e.message }));
+    },
   });
   const testing = testRequest.isPending;
 
@@ -591,17 +611,42 @@ function ProfileSheet({
     }
     const requestExtraBody = extraBodyForRequest();
     if (requestExtraBody === null) return;
-    testRequest.mutate({ requestExtraBody, revision: route.id });
+    testRequest.mutate({ requestExtraBody, revision: route.id, timeout: timeoutSeconds });
   }
 
+  const retest = useMutation({
+    mutationFn: api.testSavedLLMProfile,
+    onSuccess: (r) => {
+      if (!r.ok) toast.error(t("Connection failed: {error}", { error: r.error ?? t("unknown") }));
+      else if (r.request_timeout_seconds === undefined)
+        toast.warning(t("Connected, but the server did not confirm the timeout used for this test."));
+      else
+        toast.success(t("Connected · {latency}ms · {model}", { latency: r.latency_ms ?? "?", model: r.model ?? "?" }));
+    },
+    onError: (e) => toast.error(t("Test error: {error}", { error: e.message })),
+  });
+
   const saveRequest = useMutation({
-    mutationFn: api.saveLLMProfile,
+    mutationFn: ({ draftTimeout: _, ...body }: Parameters<typeof api.saveLLMProfile>[0] & { draftTimeout: number }) =>
+      api.saveLLMProfile(body),
     gcTime: 0,
     onSettled: () => {
       saveRequest.reset();
     },
-    onSuccess: ({ id }, saved) => {
-      if (saved.id === undefined)
+    onSuccess: ({ id, request_timeout_seconds: confirmedTimeout }, saved) => {
+      // Older APIs accept unknown fields and return only the profile ID.
+      const status = profileTimeoutSaveStatus(saved.draftTimeout, saved.request_timeout_seconds, confirmedTimeout);
+      if (status === "changed")
+        toast.warning(t("Profile saved. The timeout was updated in another session."), {
+          action: { label: t("Test saved profile"), onClick: () => retest.mutate(id) },
+        });
+      else if (status === "unconfirmed")
+        toast.warning(
+          t(
+            "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.",
+          ),
+        );
+      else if (saved.id === undefined)
         toast.success(t('Created: {name} (use "Set as active" on its card to enable it)', { name: saved.name }));
       else
         toast.success(
@@ -630,6 +675,7 @@ function ProfileSheet({
     const requestExtraBody = extraBodyForRequest();
     if (requestExtraBody === null) return;
     saveRequest.mutate({
+      draftTimeout: timeoutSeconds,
       ...(profile ? { id: Number(profile.id) } : {}),
       name: name.trim(),
       format,
@@ -653,6 +699,7 @@ function ProfileSheet({
       // The field-name switch only matters for openai (Chat Completions); every other format falls back to the default,
       // and the backend re-applies the same normalization; this just keeps the UI from sending contradictory values.
       max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
+      request_timeout_seconds: profileTimeoutUpdate(profile, timeoutSeconds),
       extra_body: requestExtraBody,
       session_header_key: sessionHeaderKey.trim(),
       user_agent: userAgent.trim(),
@@ -978,6 +1025,28 @@ function ProfileSheet({
                 checked={streaming}
                 onCheckedChange={(v) => dispatch({ type: "formFieldChanged", patch: { streaming: v } })}
                 aria-label={t("Streaming output")}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-4 border-t pt-3">
+              <div className="grid gap-0.5">
+                <Label htmlFor="p-request-timeout" className="text-sm">
+                  {t("Request timeout (seconds)")}
+                </Label>
+                <p className="text-muted-foreground text-xs">
+                  {t(
+                    "0 inherits the server settings for response headers and idle reads. A positive value sets each timeout separately to that many seconds (600 = 10 minutes). Use -1 to disable both. Connection tests also have a 30-second cap.",
+                  )}
+                </p>
+              </div>
+              <Input
+                id="p-request-timeout"
+                type="number"
+                min={-1}
+                max={86400}
+                className="w-28 shrink-0"
+                value={requestTimeout}
+                onChange={(e) => dispatch({ type: "formFieldChanged", patch: { requestTimeout: e.target.value } })}
+                placeholder="0"
               />
             </div>
           </div>

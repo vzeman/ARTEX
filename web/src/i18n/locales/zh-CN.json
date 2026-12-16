@@ -2990,5 +2990,12 @@
   "In shadow mode nothing acts on these.": "影子模式下，不会依据这些信号采取任何行动。",
   "Also allow this target for the task's egress": "同时允许此目标用于该任务的出站访问",
   "The target was approved, but its egress grant could not be written.": "目标已批准，但出站授权未能写入。",
-  "Approved, but {count} egress grant(s) could not be written.": "已批准，但有 {count} 条出站授权未能写入。"
+  "Approved, but {count} egress grant(s) could not be written.": "已批准，但有 {count} 条出站授权未能写入。",
+  "Request timeout (seconds)": "请求超时（秒）",
+  "0 inherits the server settings for response headers and idle reads. A positive value sets each timeout separately to that many seconds (600 = 10 minutes). Use -1 to disable both. Connection tests also have a 30-second cap.": "填 0 继承服务端的响应头和空闲读取超时。填正数可分别限制这两段等待时间，例如填 600 表示各 10 分钟。填 -1 关闭两项超时。测试连接另有 30 秒上限。",
+  "Draft connection succeeded · {latency}ms · {model}": "草稿配置连接成功 · {latency} 毫秒 · {model}",
+  "Profile saved. The timeout was updated in another session.": "配置已保存，超时时间沿用其他会话更新后的值。",
+  "Test saved profile": "测试已保存的配置",
+  "Connected, but the server did not confirm the timeout used for this test.": "已连接，但服务端未确认本次测试使用的超时时间。",
+  "Profile saved, but the server did not confirm the timeout. Check the server version and save the timeout again.": "模型配置已保存，但服务端未确认超时设置。请检查服务端版本后重新保存超时设置。"
 }
