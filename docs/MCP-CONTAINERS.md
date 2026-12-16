@@ -99,6 +99,11 @@ While traffic capture is on, the runner mounts the recording CA read-only into t
 MCP container, and the bridge adds it to Chromium's NSS store when the image has
 `certutil`. Turning capture on or off replaces the container on its next call.
 
+Without an own image, use the shared browser instead: set `ARTEX_SHARED_BROWSER=true`
+in `.env` and recreate the panel (see [SANDBOX.md](SANDBOX.md)). The `browser` row's
+command, arguments and environment are not used with the sandbox on; the runner
+profile is authoritative.
+
 ## Other MCP images and files
 
 The `runtime` target of `Dockerfile.mcp-rea` supplies the bridge, exec wrapper,
