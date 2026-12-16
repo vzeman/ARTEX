@@ -2987,5 +2987,8 @@
   "Asset {id}": "Varlık {id}",
   "Score {score}": "Skor {score}",
   "Hint written": "İpucu yazıldı",
-  "In shadow mode nothing acts on these.": "Gölge modunda bunlara göre hiçbir işlem yapılmaz."
+  "In shadow mode nothing acts on these.": "Gölge modunda bunlara göre hiçbir işlem yapılmaz.",
+  "Also allow this target for the task's egress": "Bu hedefe görevin çıkışı için de izin ver",
+  "The target was approved, but its egress grant could not be written.": "Hedef onaylandı, ancak çıkış izni yazılamadı.",
+  "Approved, but {count} egress grant(s) could not be written.": "Onaylandı, ancak {count} çıkış izni yazılamadı."
 }

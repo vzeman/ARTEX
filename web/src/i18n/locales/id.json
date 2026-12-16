@@ -2987,5 +2987,8 @@
   "Asset {id}": "Aset {id}",
   "Score {score}": "Skor {score}",
   "Hint written": "Petunjuk ditulis",
-  "In shadow mode nothing acts on these.": "Dalam mode bayangan, tidak ada tindakan yang diambil terhadap ini."
+  "In shadow mode nothing acts on these.": "Dalam mode bayangan, tidak ada tindakan yang diambil terhadap ini.",
+  "Also allow this target for the task's egress": "Izinkan juga target ini untuk egress tugas",
+  "The target was approved, but its egress grant could not be written.": "Target disetujui, tetapi izin egress-nya tidak dapat disimpan.",
+  "Approved, but {count} egress grant(s) could not be written.": "Disetujui, tetapi {count} izin egress tidak dapat disimpan."
 }

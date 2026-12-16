@@ -2987,5 +2987,8 @@
   "Asset {id}": "Actif {id}",
   "Score {score}": "Score {score}",
   "Hint written": "Indication écrite",
-  "In shadow mode nothing acts on these.": "En mode observation, rien n'agit sur ces signaux."
+  "In shadow mode nothing acts on these.": "En mode observation, rien n'agit sur ces signaux.",
+  "Also allow this target for the task's egress": "Autoriser aussi cette cible pour la sortie de la tâche",
+  "The target was approved, but its egress grant could not be written.": "La cible a été approuvée, mais son autorisation de sortie n'a pas été enregistrée.",
+  "Approved, but {count} egress grant(s) could not be written.": "Approuvé, mais {count} autorisation(s) de sortie n'ont pas été enregistrées."
 }

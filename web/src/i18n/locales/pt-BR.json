@@ -2987,5 +2987,8 @@
   "Asset {id}": "Ativo {id}",
   "Score {score}": "Pontuação {score}",
   "Hint written": "Dica gravada",
-  "In shadow mode nothing acts on these.": "No modo sombra, nada age sobre estes sinais."
+  "In shadow mode nothing acts on these.": "No modo sombra, nada age sobre estes sinais.",
+  "Also allow this target for the task's egress": "Permitir também este alvo na saída da tarefa",
+  "The target was approved, but its egress grant could not be written.": "O alvo foi aprovado, mas a permissão de saída não foi gravada.",
+  "Approved, but {count} egress grant(s) could not be written.": "Aprovado, mas {count} permissão(ões) de saída não foram gravadas."
 }

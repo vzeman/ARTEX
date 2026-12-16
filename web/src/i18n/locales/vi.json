@@ -2987,5 +2987,8 @@
   "Asset {id}": "Tài sản {id}",
   "Score {score}": "Điểm {score}",
   "Hint written": "Đã ghi gợi ý",
-  "In shadow mode nothing acts on these.": "Ở chế độ chỉ quan sát, không có gì hành động dựa trên các tín hiệu này."
+  "In shadow mode nothing acts on these.": "Ở chế độ chỉ quan sát, không có gì hành động dựa trên các tín hiệu này.",
+  "Also allow this target for the task's egress": "Đồng thời cho phép mục tiêu này trong egress của tác vụ",
+  "The target was approved, but its egress grant could not be written.": "Mục tiêu đã được duyệt, nhưng quyền egress không được ghi.",
+  "Approved, but {count} egress grant(s) could not be written.": "Đã duyệt, nhưng {count} quyền egress không được ghi."
 }

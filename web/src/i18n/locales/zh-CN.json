@@ -2987,5 +2987,8 @@
   "Asset {id}": "资产 {id}",
   "Score {score}": "得分 {score}",
   "Hint written": "已写入提示",
-  "In shadow mode nothing acts on these.": "影子模式下，不会依据这些信号采取任何行动。"
+  "In shadow mode nothing acts on these.": "影子模式下，不会依据这些信号采取任何行动。",
+  "Also allow this target for the task's egress": "同时允许此目标用于该任务的出站访问",
+  "The target was approved, but its egress grant could not be written.": "目标已批准，但出站授权未能写入。",
+  "Approved, but {count} egress grant(s) could not be written.": "已批准，但有 {count} 条出站授权未能写入。"
 }
