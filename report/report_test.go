@@ -24,7 +24,7 @@ func TestMarkdownCoverageGaps(t *testing.T) {
 		l    *db.CoverageLedger
 		want []string
 	}{
-		{"ledger", l, []string{"## Coverage gaps", "timeout", "Incomplete scan", "open gaps: 3", "- unrecorded_risk_class sqli", "- needs_follow_up /a xss", "- needs_follow_up com.example/.MainActivity authn_bypass [vector=deeplink]"}},
+		{"ledger", l, []string{"## Coverage gaps", "timeout", "Incomplete scan", "open gaps: 3", "- unrecorded_risk_class sqli", "- **Still open**: /a (xss) \u2014 no explanation was recorded", "- **Still open**: com.example/.MainActivity (authn_bypass, vector deeplink) \u2014 "}},
 		{"coverage off", nil, nil},
 	}
 	for _, c := range cases {
@@ -47,7 +47,7 @@ func TestMarkdownCoverageGapsCap(t *testing.T) {
 		entries = append(entries, db.CoverageEntry{Surface: "/p", RiskArea: "xss", Outcome: db.OutcomeNeedsFollowUp})
 	}
 	md := Markdown(Input{Title: "t", Coverage: db.BuildCoverageLedger(entries, nil, db.CoverageCompleteness{})})
-	if n := strings.Count(md, "\n- needs_follow_up /p xss"); n != reportMaxGaps {
+	if n := strings.Count(md, "\n- **Still open**: /p (xss) \u2014 "); n != reportMaxGaps {
 		t.Fatalf("listed %d gaps, want %d", n, reportMaxGaps)
 	}
 	if !strings.Contains(md, "- and 30 more (see the coverage API)") {
@@ -198,7 +198,7 @@ func TestMarkdownDetailedReportFenceBalance(t *testing.T) {
 	// An unclosed ```http fence that opens well before the 8 KiB cap and is still
 	// open where the body gets cut.
 	unclosed := "## Evidence\n\n```http\n" + strings.Repeat("GET /orders/7 HTTP/1.1\nHost: victim\n\n", 400)
-	if !unbalancedFence(strings.TrimSpace(unclosed[:reportMaxReportBytes])) {
+	if unclosedFence(strings.TrimSpace(unclosed[:reportMaxReportBytes])) == "" {
 		t.Fatalf("fixture does not cut inside an open fence")
 	}
 	rows := map[int64]db.FindingQuality{
@@ -494,5 +494,68 @@ func TestMarkdownLeavesOutTriagedFindings(t *testing.T) {
 	md = Markdown(Input{Title: "t", Findings: []*db.Node{triaged(2, "fp-sqli", db.FindingFalsePositive)}})
 	if !strings.Contains(md, "Confirmed findings: **0**") || !strings.Contains(md, "_No vulnerabilities confirmed this time._") {
 		t.Errorf("all-triaged report still claims findings:\n%s", md)
+	}
+}
+
+// The client deliverable lists only machine-verified findings. An unverified
+// claim is withheld from the list, counted, and still printed in its own
+// section, so nothing disappears from the operator's view.
+func TestMarkdownDeliverableWithholdsUnverified(t *testing.T) {
+	rows := map[int64]db.FindingQuality{
+		8: {FindingMeta: db.FindingMeta{ID: 1, Status: db.FindingConfirmed}, PoeLevel: 3, VerificationStatus: db.VerificationVerified},
+		9: {FindingMeta: db.FindingMeta{ID: 2, Status: db.FindingPending}, PoeLevel: 0, VerificationStatus: db.VerificationUnverified},
+	}
+	md := Markdown(Input{
+		Title: "t", GeneratedAt: time.Unix(0, 0), DeliverableOnly: true,
+		Findings: []*db.Node{reportNode(8, "high", "BOLA"), reportNode(9, "critical", "role header")},
+		Quality:  rows,
+	})
+	if !strings.Contains(md, "- Confirmed findings: **1**") {
+		t.Fatalf("deliverable counted the unverified claim as confirmed:\n%s", md)
+	}
+	if !strings.Contains(md, "- Withheld, not machine-verified (listed below, not part of the deliverable): 1") {
+		t.Fatalf("missing withheld count:\n%s", md)
+	}
+	if !strings.Contains(md, "## Withheld unverified claims") || !strings.Contains(md, "### W1. [CRITICAL] role header") {
+		t.Fatalf("withheld claim not printed:\n%s", md)
+	}
+	if strings.Contains(md, "### 2. [CRITICAL] role header") {
+		t.Fatalf("unverified claim listed as a finding:\n%s", md)
+	}
+	if !strings.Contains(md, "### 1. [HIGH] BOLA") {
+		t.Fatalf("verified finding missing:\n%s", md)
+	}
+}
+
+// Without the flag the report is byte-for-byte the old shape: every finding is
+// listed in place and there is no withheld section.
+func TestMarkdownDefaultListsUnverifiedInPlace(t *testing.T) {
+	rows := map[int64]db.FindingQuality{
+		9: {FindingMeta: db.FindingMeta{ID: 2, Status: db.FindingPending}, VerificationStatus: db.VerificationUnverified},
+	}
+	md := Markdown(Input{Title: "t", GeneratedAt: time.Unix(0, 0),
+		Findings: []*db.Node{reportNode(9, "critical", "role header")}, Quality: rows})
+	if strings.Contains(md, "## Withheld unverified claims") {
+		t.Fatalf("default report gained a withheld section:\n%s", md)
+	}
+	if !strings.Contains(md, "### 1. [CRITICAL] role header") || !strings.Contains(md, "- Confirmed findings: **1**") {
+		t.Fatalf("default report no longer lists the finding in place:\n%s", md)
+	}
+}
+
+// A finding whose verification is missing, unreadable, blocked or not assessed
+// is not machine-verified, so the deliverable withholds it too, and a report
+// with nothing verified claims no confirmed finding.
+func TestMarkdownDeliverableWithholdsEverythingNotVerified(t *testing.T) {
+	nodes := []*db.Node{reportNode(1, "high", "missing row"), reportNode(2, "high", "blocked one"), reportNode(3, "high", "not assessed one")}
+	rows := map[int64]db.FindingQuality{
+		2: {FindingMeta: db.FindingMeta{ID: 2, Status: db.FindingPending}, VerificationStatus: db.VerificationBlocked},
+		3: {FindingMeta: db.FindingMeta{ID: 3, Status: db.FindingPending}, VerificationStatus: db.VerificationNotAssessed},
+	}
+	for name, quality := range map[string]map[int64]db.FindingQuality{"rows": rows, "unavailable": nil} {
+		md := Markdown(Input{Title: "t", GeneratedAt: time.Unix(0, 0), DeliverableOnly: true, Findings: nodes, Quality: quality})
+		if !strings.Contains(md, "- Confirmed findings: **0**") || !strings.Contains(md, "not part of the deliverable): 3") {
+			t.Errorf("%s: not every unverified finding was withheld:\n%s", name, md)
+		}
 	}
 }

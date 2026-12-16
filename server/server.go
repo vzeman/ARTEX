@@ -114,6 +114,8 @@ type Server struct {
 
 	readyPG readyCache
 
+	llmReloadMu sync.Mutex // serializes configuration reads through global publication
+
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
@@ -156,10 +158,8 @@ type Server struct {
 	triggerActive map[string]int
 	triggerCfg    map[string]triggerBehavior
 
-	// profChatAgents caches a per-profile ChatAgent (chat page), keyed by profile id.
-	// Built lazily on first use; invalidated when any profile is saved/activated/deleted
-	// so edits take effect.
-	profMu         sync.Mutex
+	// Both caches share provCacheMu and provCacheGen so a profile edit
+	// invalidates the provider and its chat instance together.
 	profChatAgents map[int64]*agent.ChatAgent // per-profile ChatAgent cache (chat page)
 
 	// provByProfile caches ONE provider per LLM profile id so every agent bound or
@@ -502,14 +502,28 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	return cfg, ok
 }
 
+// A connection test with no override uses the saved timeout when available.
+func profileTimeoutSeconds(value *int, stored *db.LLMProfile) int {
+	if value != nil {
+		return db.ClampRequestTimeoutSeconds(*value)
+	}
+	if stored != nil {
+		return stored.RequestTimeoutSeconds
+	}
+	return 0
+}
+
 func configFromProfile(p *db.LLMProfile) (agent.Config, bool) {
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
-	cfg.ReasoningEffort = p.ReasoningEffort
+	if p.ReasoningEffort != "" {
+		cfg.ReasoningEffort = p.ReasoningEffort
+	}
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
+	cfg.RequestTimeout = time.Duration(db.ClampRequestTimeoutSeconds(p.RequestTimeoutSeconds)) * time.Second
 	cfg.ExtraBody = p.ExtraBody
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.UserAgent = p.UserAgent
@@ -570,20 +584,38 @@ func (s *Server) prepareLegacyLLMProfile(cfg agent.Config) (*db.LLMProfile, erro
 		APIKey: cfg.APIKey, RatePerSecond: cfg.RatePerSecond, RatePerMinute: cfg.RatePerMinute,
 		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
-		MaxTokens: maxTokens, MaxTokensField: maxTokensField, ExtraBody: extraBody, SessionHeaderKey: sessionHeaderKey, UserAgent: userAgent, Options: affinityOptions,
+		MaxTokens: maxTokens, MaxTokensField: maxTokensField, KeepRequestTimeout: true, ExtraBody: extraBody, SessionHeaderKey: sessionHeaderKey, UserAgent: userAgent, Options: affinityOptions,
 		Retry: retry, CustomHeaders: cfg.CustomHeaders, ClearCustomHeaders: clearCustomHeaders,
 	}, nil
+}
+
+func (s *Server) currentLLMConfig() (agent.Config, bool) {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	return s.llmCfg, s.llmOn
+}
+
+func (s *Server) reloadLLM(load func() (agent.Config, bool)) (agent.Config, bool, error) {
+	// Take the snapshot inside the lock. An earlier save can resume after a
+	// later one has committed, so locking only the final assignment is too late.
+	s.llmReloadMu.Lock()
+	defer s.llmReloadMu.Unlock()
+	cfg, ok := load()
+	if !ok {
+		return cfg, false, nil
+	}
+	return cfg, true, s.applyLLM(cfg)
 }
 
 // reapplyActiveProfile hot-reloads the engine from the active DB profile so that
 // saving or activating a profile takes effect without a restart. Best-effort:
 // logs on failure and leaves the running engine untouched.
 func (s *Server) reapplyActiveProfile() {
-	cfg, ok := s.loadLLMConfig()
+	cfg, ok, err := s.reloadLLM(s.loadLLMConfig)
 	if !ok {
 		return
 	}
-	if err := s.applyLLM(cfg); err != nil {
+	if err != nil {
 		log.Printf("[engine] reapply active profile failed: %v", err)
 		return
 	}
@@ -640,9 +672,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
-	s.cfgMu.Lock()
-	s.llmDirect = prov
-	s.cfgMu.Unlock()
+	direct := prov
 	// LLM failover pool (default off): wraps the active profile in a failover chain and switches to the next one automatically when the current is unavailable.
 	// It only affects this "global active profile" path — agent-bound / task-pinned ones go through providerForProfile,
 	// still owning that profile exclusively by default (see poolForBinding). When off or with no alternatives, the original provider is returned and behavior is unchanged.
@@ -669,6 +699,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
 	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
+	s.llmDirect = direct
 	s.llmProv = prov
 	s.llmCfg = cfg
 	s.llmHealthProfileID = healthID
@@ -695,9 +726,12 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.RatePerSecond, cfg.RatePerMinute = p.RatePerSecond, p.RatePerMinute
 	cfg.ContextWindowK = p.ContextWindowK
 	cfg.ThinkingType = p.ThinkingType
-	cfg.ReasoningEffort = p.ReasoningEffort
+	if p.ReasoningEffort != "" {
+		cfg.ReasoningEffort = p.ReasoningEffort
+	}
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
+	cfg.RequestTimeout = time.Duration(db.ClampRequestTimeoutSeconds(p.RequestTimeoutSeconds)) * time.Second
 	cfg.ExtraBody = p.ExtraBody
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.UserAgent = p.UserAgent
@@ -821,9 +855,10 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 // chatAgentForProfile returns a ChatAgent built from a specific LLM profile, cached
 // per profile id. Returns nil if the profile is missing or has no API key.
 func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
-	s.profMu.Lock()
+	s.provCacheMu.Lock()
 	cached := s.profChatAgents[id]
-	s.profMu.Unlock()
+	generation := s.provCacheGen
+	s.provCacheMu.Unlock()
 	if cached != nil {
 		return cached
 	}
@@ -839,13 +874,20 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
-	s.profMu.Lock()
-	if ex := s.profChatAgents[id]; ex != nil { // lost the race → keep the winner
-		ca = ex
-	} else {
+	return s.publishProfileChat(id, generation, ca)
+}
+
+func (s *Server) publishProfileChat(id int64, generation uint64, ca *agent.ChatAgent) *agent.ChatAgent {
+	s.provCacheMu.Lock()
+	defer s.provCacheMu.Unlock()
+	if current := s.profChatAgents[id]; current != nil {
+		return current
+	}
+	// An in-flight turn may finish with its original profile, but later turns
+	// must resolve the updated configuration.
+	if generation == s.provCacheGen {
 		s.profChatAgents[id] = ca
 	}
-	s.profMu.Unlock()
 	return ca
 }
 
@@ -853,11 +895,9 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 // save/activate/delete — or an agent's binding change — rebuilds pinned tasks' agents
 // (and re-resolves each agent's bound model) on their next round.
 func (s *Server) invalidateProfileAgents() {
-	s.profMu.Lock()
-	s.profChatAgents = map[int64]*agent.ChatAgent{}
-	s.profMu.Unlock()
 	s.provCacheMu.Lock()
 	s.provCacheGen++
+	s.profChatAgents = map[int64]*agent.ChatAgent{}
 	s.provByProfile = map[int64]*provEntry{}
 	s.provCacheMu.Unlock()
 	s.invalidateTaskAgents()
@@ -1009,6 +1049,9 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "PATCH /api/exploration/findings/{id}", perm.Authenticated, s.patchFinding)
 	s.handle(mux, "POST /api/exploration/findings/bulk-status", perm.Authenticated, s.bulkPatchFindingStatus)
 	s.handle(mux, "POST /api/exploration/findings/bulk-report-state", perm.Authenticated, s.bulkPatchFindingReportState)
+	s.handle(mux, "POST /api/exploration/findings/{id}/archive", perm.Authenticated, s.archiveFinding)
+	s.handle(mux, "POST /api/exploration/findings/{id}/restore", perm.Authenticated, s.restoreFinding)
+	s.handle(mux, "POST /api/exploration/findings/bulk-delete", perm.Authenticated, s.bulkDeleteFindings)
 	s.handle(mux, "DELETE /api/exploration/findings/{id}", perm.Authenticated, s.deleteFinding)
 	s.handle(mux, "GET /api/exploration/intents", perm.Authenticated, s.intents)
 	s.handle(mux, "GET /api/exploration/graph", perm.Authenticated, s.explorationGraph)
@@ -1685,7 +1728,9 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
-	cfg.ReasoningEffort = req.ReasoningEffort
+	if req.ReasoningEffort != "" {
+		cfg.ReasoningEffort = req.ReasoningEffort
+	}
 	cfg.CustomHeaders = req.CustomHeaders
 	if k := req.ContextWindowK; k > 0 { // 0 = keep default (200K); cap at 1M
 		if k > 1000 {
@@ -1738,12 +1783,12 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	s.invalidateProfileAgents()
 	// Build the runtime provider from the complete persisted configuration.
 	// This also keeps global and profile-bound calls on the same settings.
-	var ok bool
-	if cfg, ok = s.loadLLMConfig(); !ok {
+	cfg, ok, err := s.reloadLLM(s.loadLLMConfig)
+	if !ok {
 		writeErr(w, 500, "saved provider is unavailable")
 		return
 	}
-	if err := s.applyLLM(cfg); err != nil {
+	if err != nil {
 		writeErr(w, 400, "provider init failed: "+err.Error())
 		return
 	}
@@ -1768,11 +1813,12 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		CustomHeaders    string  `json:"custom_headers"`
 		// Which request key carries the output cap (openai format only): "" = max_tokens,
 		// "max_completion_tokens" = the newer key. Omitted (nil) = the stored profile's choice.
-		MaxTokensField      *string `json:"max_tokens_field"`
-		ExtraBody           *string `json:"extra_body"`
-		SessionHeaderMode   *string `json:"session_header_mode"`
-		SessionRecoveryMode *string `json:"session_recovery_mode"`
-		PromptCacheKeyMode  *string `json:"prompt_cache_key_mode"`
+		MaxTokensField        *string `json:"max_tokens_field"`
+		RequestTimeoutSeconds *int    `json:"request_timeout_seconds"`
+		ExtraBody             *string `json:"extra_body"`
+		SessionHeaderMode     *string `json:"session_header_mode"`
+		SessionRecoveryMode   *string `json:"session_recovery_mode"`
+		PromptCacheKeyMode    *string `json:"prompt_cache_key_mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1785,7 +1831,13 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// form left empty from the row first; explicit form values still win.
 	var stored *db.LLMProfile
 	if req.ProfileID != nil {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+		p, err := s.m.pg.ProfileByID(*req.ProfileID)
+		// A saved-profile retest must never fall back to a different profile.
+		if req.Provider == "" && req.Model == "" && (err != nil || p == nil) {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "saved profile unavailable"})
+			return
+		}
+		if err == nil {
 			stored = p
 		}
 	}
@@ -1825,12 +1877,15 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// mirror production: send the SAME thinking params so a provider that rejects the
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
-	cfg.ReasoningEffort = req.ReasoningEffort
+	if req.ReasoningEffort != "" {
+		cfg.ReasoningEffort = req.ReasoningEffort
+	}
 	// Likewise, the streaming mode follows that profile's choice: endpoints supporting only one of the two channels must fail
 	// here already, instead of discovering mid-conversation that "the profile that passed the test cannot run at all".
 	if req.Streaming != nil {
 		cfg.Stream = *req.Streaming
 	}
+	cfg.RequestTimeout = time.Duration(profileTimeoutSeconds(req.RequestTimeoutSeconds, stored)) * time.Second
 	// The output-cap key follows the profile as well: OpenAI reasoning models reject
 	// max_tokens with unsupported_parameter, so a profile set to max_completion_tokens
 	// must be tested with that key, or the test 400s while conversations would work.
@@ -1950,6 +2005,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	transport := s.modelTransport(guard, proxyURL)
+	transport.ResponseHeaderTimeout, _ = cfg.ResponseTimeouts()
 	defer transport.CloseIdleConnections()
 	cfg.HTTPTransport = transport
 	cfg.RedirectPolicy = guard
@@ -1964,7 +2020,8 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// Return the model's actual reply so a "passed" test has evidence: you can see it really spoke, not just an HTTP 200.
 	writeJSON(w, 200, map[string]any{
 		"ok": true, "latency_ms": lat.Milliseconds(), "model": cfg.Model, "reply": truncateReply(reply),
-		"policy": func() llmpolicy.Policy { p, _ := cfg.CachePolicy(); return p }(),
+		"request_timeout_seconds": int(cfg.RequestTimeout / time.Second),
+		"policy":                  func() llmpolicy.Policy { p, _ := cfg.CachePolicy(); return p }(),
 	})
 }
 
@@ -1991,25 +2048,27 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
-	Name                 string   `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
-	CategoryID           *int64   `json:"category_id,omitempty"`
-	Description          string   `json:"description"`
-	Goal                 string   `json:"goal"`
-	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
-	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
-	SourceTaskIDs        []string `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
-	CompanyIDs           []int64  `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
-	TimeoutSeconds       int      `json:"timeout_seconds"`
-	LLMRotate            *bool    `json:"llm_rotate"`                  // distribute worker intents across the ordered profiles
-	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
-	PlanQuietMode        *bool    `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
-	TargetGate           *bool    `json:"target_gate,omitempty"`       // approval gate for asset targets; omitted/null defaults ON for scoped tasks (company_ids or intercept_rules) and OFF otherwise; pass false to explicitly opt out
-	Turbo                *bool    `json:"turbo,omitempty"`             // Turbo mode: approval requests of the task are accepted automatically and recorded as decided by turbo; omitted/null/true = on, false = off. It does not change target_gate, block rules or sandbox egress.
-	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
-	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
-	TaskMode             string   `json:"task_mode,omitempty"`         // "goal" (default) or "coverage" (Active-SLAM frontier mode)
-	CoverageProfile      string   `json:"coverage_profile,omitempty"`  // built-in profile: web_api, auth_access, recon_surface
-	CoverageRiskClasses  []string `json:"coverage_risk_classes,omitempty"`
+	Name                 string             `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
+	CategoryID           *int64             `json:"category_id,omitempty"`
+	Description          string             `json:"description"`
+	Goal                 string             `json:"goal"`
+	TemplateID           *int64             `json:"template_id,omitempty"`     // optional Task Template whose stored goals seed this task
+	Goals                *[]db.TemplateGoal `json:"goals,omitempty"`           // operator-edited template goals; omitted = use the template's stored list
+	LLMProfileID         *int64             `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
+	LLMProfileIDs        []int64            `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
+	SourceTaskIDs        []string           `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
+	CompanyIDs           []int64            `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
+	TimeoutSeconds       int                `json:"timeout_seconds"`
+	LLMRotate            *bool              `json:"llm_rotate"`                  // distribute worker intents across the ordered profiles
+	PlanHeartbeatSeconds int                `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
+	PlanQuietMode        *bool              `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
+	TargetGate           *bool              `json:"target_gate,omitempty"`       // approval gate for asset targets; omitted/null defaults ON for scoped tasks (company_ids or intercept_rules) and OFF otherwise; pass false to explicitly opt out
+	Turbo                *bool              `json:"turbo,omitempty"`             // Turbo mode: approval requests of the task are accepted automatically and recorded as decided by turbo; omitted/null/true = on, false = off. It does not change target_gate, block rules or sandbox egress.
+	SeedFirstIntent      *bool              `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
+	CoverageEnabled      *bool              `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
+	TaskMode             string             `json:"task_mode,omitempty"`         // "goal" (default) or "coverage" (Active-SLAM frontier mode)
+	CoverageProfile      string             `json:"coverage_profile,omitempty"`  // built-in profile: web_api, auth_access, recon_surface
+	CoverageRiskClasses  []string           `json:"coverage_risk_classes,omitempty"`
 	// InterceptRules: task-level asset interception/allow rules (entered at creation, stored in task_intercept_rules, never the global table).
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 	// Credentials: test accounts declared at creation (#3). An empty password means
@@ -2077,6 +2136,18 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid task-level intercept rules: "+err.Error())
 		return
 	}
+	seedGoals, err := s.taskTemplateSeedGoals(req.TemplateID, req.Goals)
+	if err != nil {
+		switch {
+		case errors.Is(err, db.ErrTaskTemplateNotFound):
+			writeErr(w, http.StatusNotFound, "task template not found")
+		case errors.Is(err, db.ErrTaskTemplateInvalid):
+			writeErr(w, 400, err.Error())
+		default:
+			writeErr(w, 500, err.Error())
+		}
+		return
+	}
 	if err := s.checkSandboxReady(r.Context()); err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err.Error())
 		return
@@ -2111,7 +2182,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	log.Printf("[task] created task #%s description=%q goal=%q", t.ID, req.Description, req.Goal)
+	t.SeedGoals = seedGoals
+	log.Printf("[task] created task #%s description=%q goal=%q template_goals=%d", t.ID, req.Description, req.Goal, len(seedGoals))
 	// Task credentials (#3): rows land after the task row commits; a bad entry
 	// fails the whole request so the UI never shows a half-configured task.
 	if len(req.Credentials) > 0 {
@@ -2130,6 +2202,39 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	// launchTask is async internally and never blocks the UI — goal decomposition visibly proceeds in the background.
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+}
+
+// taskTemplateSeedGoals resolves the ordered goal list a new task should seed
+// directly. A nil template id keeps the existing LLM decomposition path. When a
+// template is selected, an explicit goals list (even an empty one) is the
+// operator's edited copy; otherwise the template's stored list is used.
+func (s *Server) taskTemplateSeedGoals(templateID *int64, edited *[]db.TemplateGoal) ([]db.TemplateGoal, error) {
+	if templateID == nil {
+		if edited != nil {
+			return nil, fmt.Errorf("%w: goals require template_id", db.ErrTaskTemplateInvalid)
+		}
+		return nil, nil
+	}
+	if *templateID <= 0 {
+		return nil, fmt.Errorf("%w: invalid task template id", db.ErrTaskTemplateInvalid)
+	}
+	template, err := s.m.PG().GetTaskTemplate(*templateID)
+	if err != nil {
+		return nil, err
+	}
+	if template == nil {
+		return nil, db.ErrTaskTemplateNotFound
+	}
+	if edited != nil {
+		if len(*edited) == 0 {
+			return nil, fmt.Errorf("%w: goals cannot be empty when template_id is set", db.ErrTaskTemplateInvalid)
+		}
+		return db.NormalizeTemplateGoals(*edited)
+	}
+	if len(template.Goals) == 0 {
+		return nil, nil
+	}
+	return append([]db.TemplateGoal(nil), template.Goals...), nil
 }
 
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
@@ -2731,7 +2836,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	f, err := t.Store.ListByKind(db.KindFinding, 200)
+	f, err := t.Store.ListActiveFindings(200)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2756,7 +2861,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, source := range sources {
-		nodes, listErr := source.Store.ListByKind(db.KindFinding, 200)
+		nodes, listErr := source.Store.ListActiveFindings(200)
 		if listErr != nil {
 			writeErr(w, 500, listErr.Error())
 			return
@@ -2908,7 +3013,8 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "all":
-		// empty filter = no conditions added.
+		// Export every finding, including archived rows; no archive filter.
+		filter.IncludeArchived = true
 	case "filtered", "":
 		filter = findingFilterFromQuery(q)
 	default:
@@ -3145,9 +3251,9 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, findingFromDB(f, s.resolveAssetIDs(f.AssetIDs)))
 }
 
-// maxBulkFindingStatus caps one bulk status request. The UI acts on a page at a
+// maxBulkFindings caps one bulk findings request. The UI acts on a page at a
 // time, so this is far above a normal selection and still bounds the work.
-const maxBulkFindingStatus = 500
+const maxBulkFindings = 500
 
 // bulkPatchFindingStatus sets the same triage status on a batch of findings in
 // one transaction. Ids that do not exist are reported per id, not as a batch
@@ -3167,7 +3273,7 @@ func (s *Server) bulkPatchFindingStatus(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, "bad status: "+body.Status)
 		return
 	}
-	ids := normalizeFindingIDs(body.IDs, maxBulkFindingStatus)
+	ids := normalizeFindingIDs(body.IDs, maxBulkFindings)
 	if len(ids) == 0 {
 		writeErr(w, 400, "no finding ids")
 		return
@@ -3222,7 +3328,7 @@ func (s *Server) bulkPatchFindingReportState(w http.ResponseWriter, r *http.Requ
 		writeErr(w, 400, "bad report_state: "+body.ReportState)
 		return
 	}
-	ids := normalizeFindingIDs(body.IDs, maxBulkFindingStatus)
+	ids := normalizeFindingIDs(body.IDs, maxBulkFindings)
 	if len(ids) == 0 {
 		writeErr(w, 400, "no finding ids")
 		return
@@ -3242,6 +3348,68 @@ func (s *Server) bulkPatchFindingReportState(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	writeJSON(w, 200, map[string]any{"updated": updated, "missing": missing, "results": results})
+}
+
+// archiveFinding soft-deletes a finding; restoreFinding makes it active again.
+// Both keep its evidence, report and exploration node. id is the standalone
+// findings-table id.
+func (s *Server) archiveFinding(w http.ResponseWriter, r *http.Request) {
+	s.setFindingArchived(w, r, true)
+}
+
+func (s *Server) restoreFinding(w http.ResponseWriter, r *http.Request) {
+	s.setFindingArchived(w, r, false)
+}
+
+func (s *Server) setFindingArchived(w http.ResponseWriter, r *http.Request, archived bool) {
+	id := int64(atoiDefault(r.PathValue("id"), 0))
+	if id <= 0 {
+		writeErr(w, 400, "bad finding id")
+		return
+	}
+	found, err := s.m.pg.SetFindingArchived(id, archived)
+	if err != nil {
+		writeArchiveError(w, err)
+		return
+	}
+	if !found {
+		writeErr(w, 404, "finding not found")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"archived": archived, "id": id})
+}
+
+// bulkDeleteFindings permanently removes a batch of findings in one
+// transaction. Like the single-delete endpoint, deletion does not emit a
+// notification; missing ids are reported per id so they do not hide successful
+// deletions in the same request.
+func (s *Server) bulkDeleteFindings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	ids := normalizeFindingIDs(body.IDs, maxBulkFindings)
+	if len(ids) == 0 {
+		writeErr(w, 400, "no finding ids")
+		return
+	}
+	results, err := s.m.pg.DeleteFindings(r.Context(), ids)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	deleted, missing := 0, 0
+	for _, res := range results {
+		if res.Found {
+			deleted++
+		} else {
+			missing++
+		}
+	}
+	writeJSON(w, 200, map[string]any{"deleted": deleted, "missing": missing, "results": results})
 }
 
 // deleteFinding removes a finding (findings row + originating exploration node).
@@ -4706,14 +4874,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if changed {
 		// rebuild agents so the new proxy/tools/prompt/web-search take hold (only if LLM configured).
-		s.cfgMu.Lock()
-		cfg, on := s.llmCfg, s.llmOn
-		s.cfgMu.Unlock()
-		if on {
-			if err := s.applyLLM(cfg); err != nil {
-				writeErr(w, 500, err.Error())
-				return
-			}
+		if _, _, err := s.reloadLLM(s.currentLLMConfig); err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
 	}
 	if err := s.m.pg.SetSettingsAtomic(r.Context(), notifications); err != nil {
@@ -5257,7 +5420,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	md := report.Markdown(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
 		AssetCounts: counts, Findings: findings, Coverage: ledger,
-		Quality: quality,
+		Quality: quality, DeliverableOnly: deliverableRequested(r),
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)
@@ -5315,6 +5478,15 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]any{"error": msg})
+}
+
+// deliverableRequested reports whether the caller asked for the client
+// deliverable, in which only machine-verified findings are listed.
+// `?deliverable=1` (or `true`) turns it on; anything else keeps the plain
+// report, so existing callers see the same output as before.
+func deliverableRequested(r *http.Request) bool {
+	v := strings.TrimSpace(r.URL.Query().Get("deliverable"))
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
 func atoiDefault(s string, d int) int {

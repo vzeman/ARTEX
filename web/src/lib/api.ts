@@ -83,6 +83,7 @@ import type {
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  ProxyPoolEntry,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -115,6 +116,7 @@ import type {
   TaskNode,
   TaskScopeRow,
   TaskTemplate,
+  TemplateGoal,
   TokenTotal,
   TokenUsage,
   Tool,
@@ -268,6 +270,7 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
   if (q.sort) p.set("sort", q.sort);
   if (q.assetScope) p.set("asset_scope", q.assetScope);
   if (q.company) p.set("company", q.company);
+  if (q.archived) p.set("archived", "1");
   return p;
 }
 
@@ -432,6 +435,8 @@ export const api = {
     categoryId?: number;
     description: string;
     goal: string;
+    templateId?: number;
+    goals?: TemplateGoal[];
     llmProfileIds?: number[];
     llmRotate?: boolean;
     sourceTaskIds?: string[];
@@ -452,6 +457,8 @@ export const api = {
       category_id: input.categoryId ?? null,
       description: input.description,
       goal: input.goal,
+      template_id: input.templateId,
+      goals: input.goals,
       llm_profile_ids: input.llmProfileIds ?? [],
       llm_rotate: input.llmRotate ?? false,
       source_task_ids: input.sourceTaskIds ?? [],
@@ -490,11 +497,11 @@ export const api = {
     }),
   taskTemplates: () => get<{ templates: TaskTemplate[] }>("/task-templates").then((r) => arr(r.templates)),
   createTaskTemplate: (
-    input: Pick<TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules">,
+    input: Pick<TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules" | "goals">,
   ) => post<TaskTemplate>("/task-templates", input),
   updateTaskTemplate: (
     id: number,
-    input: Partial<Pick<TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules">>,
+    input: Partial<Pick<TaskTemplate, "name" | "description" | "goal" | "category_id" | "intercept_rules" | "goals">>,
   ) => patch<TaskTemplate>(`/task-templates/${id}`, input),
   deleteTaskTemplate: (id: number) => del<{ deleted: number }>(`/task-templates/${id}`),
   updateTaskLLMProfiles: (id: string, llmProfileIds: number[], activeLLMProfileId?: number, llmRotate?: boolean) =>
@@ -938,6 +945,11 @@ export const api = {
       "/exploration/findings/bulk-report-state",
       { ids: ids.map(Number), report_state },
     ),
+  bulkDeleteFindings: (ids: string[]) =>
+    post<{ deleted: number; missing: number; results: { id: number; found: boolean }[] }>(
+      "/exploration/findings/bulk-delete",
+      { ids: ids.map(Number) },
+    ),
   setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
   // Save a vulnerability's name/class/severity in one call (inline edit in the findings list); only present fields are sent.
   updateFinding: (
@@ -950,6 +962,9 @@ export const api = {
       report_state?: FindingReportState;
     },
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
+  // Archive hides a vulnerability from the default findings list while keeping its evidence; restore brings it back.
+  archiveFinding: (id: string) => post<{ archived: boolean; id: number }>(`/exploration/findings/${id}/archive`),
+  restoreFinding: (id: string) => post<{ archived: boolean; id: number }>(`/exploration/findings/${id}/restore`),
   // Delete a vulnerability: removes the findings record + the source exploration node (gone from the findings list, the task findings tab, and the exploration graph together).
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
   findingRetests: (id: string) =>
@@ -1228,6 +1243,19 @@ export const api = {
       global_proxy,
     }),
 
+  // ---- Proxy pool (#545): stored candidates for the global proxy ----
+  // Addresses are write-only: entries come back with address masked. On update, omit address to keep it.
+  proxyPool: () => get<{ entries: ProxyPoolEntry[] }>(`/proxy-pool`).then((r) => arr(r.entries)),
+  proxyPoolCreate: (body: { label: string; address: string; enabled?: boolean }) =>
+    post<ProxyPoolEntry>(`/proxy-pool`, body),
+  proxyPoolUpdate: (id: number, body: { label?: string; address?: string; enabled?: boolean }) =>
+    patch<ProxyPoolEntry>(`/proxy-pool/${id}`, body),
+  proxyPoolDelete: (id: number) => del<{ deleted: number }>(`/proxy-pool/${id}`),
+  // Makes the entry the global proxy. The answer's applied reports each best-effort step.
+  proxyPoolActivate: (id: number) => post<ProxyPoolEntry>(`/proxy-pool/${id}/activate`),
+  // Checks the stored entry (never an address from the request) and stores the result on it.
+  proxyPoolCheck: (id: number) => post<ProxyPoolEntry>(`/proxy-pool/${id}/check`),
+
   // ---- Vulnerability IM push ----
   // Channels are multi-instance resources (several bots of the same kind, each with its own
   // filter rules), so they form their own group instead of the flat settings key/value store.
@@ -1355,6 +1383,11 @@ export const api = {
     proxy = "",
     context_window_k = 0,
   ) => post("/llm", { provider, model, base_url, proxy, api_key, rate_per_second, rate_per_minute, context_window_k }),
+  testSavedLLMProfile: (profile_id: number) =>
+    post<{ ok: boolean; error?: string; request_timeout_seconds?: number; latency_ms?: number; model?: string }>(
+      "/llm/test",
+      { profile_id },
+    ),
   testLLM: (
     provider: string,
     model: string,
@@ -1371,6 +1404,7 @@ export const api = {
     max_tokens_field?: string, // ""=max_tokens | "max_completion_tokens"; omitted = the stored profile's choice
     affinity?: Pick<LLMProfile, "session_header_mode" | "session_recovery_mode" | "prompt_cache_key_mode">,
     extra_body?: string, // JSON object merged into OpenAI Responses requests; omitted = use the stored profile's value
+    request_timeout_seconds?: number, // 0 = inherit server limits, -1 = no timeout; omitted = use the stored profile's value
   ) =>
     // reply = the model's actual reply (truncated); the backend marks a profile that replies with nothing as failed
     post<{
@@ -1379,6 +1413,7 @@ export const api = {
       latency_ms?: number;
       model?: string;
       reply?: string;
+      request_timeout_seconds?: number;
       policy?: { platform: string; session_header: string; prompt_cache_key: boolean; recover_session: boolean };
     }>("/llm/test", {
       provider,
@@ -1396,6 +1431,7 @@ export const api = {
       max_tokens_field,
       ...affinity,
       extra_body,
+      request_timeout_seconds,
     }),
   llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
   saveLLMProfile: (p: {
@@ -1421,6 +1457,7 @@ export const api = {
     streaming?: boolean; // true (default) = streaming | false = non-streaming
     max_tokens?: number; // output cap per reply; 0 = not sent, the server default decides
     max_tokens_field?: string; // ""=max_tokens (default) | "max_completion_tokens" (openai format only)
+    request_timeout_seconds?: number; // 0 = inherit server limits, -1 = no timeout, >0 = seconds
     extra_body?: string; // JSON object merged into top-level OpenAI Responses requests
     session_header_mode?: LLMProfile["session_header_mode"];
     session_recovery_mode?: LLMProfile["session_recovery_mode"];
@@ -1430,7 +1467,7 @@ export const api = {
     custom_headers?: string; // static Bedrock gateway headers; values are write-only
     clear_custom_headers?: boolean;
     retry?: LLMRetryOverride; // this profile's retry override; all zeros = follow the global retry policy
-  }) => post<{ id: number }>("/llm/profiles", p),
+  }) => post<{ id: number; request_timeout_seconds?: number }>("/llm/profiles", p),
   deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),
   activateLLMProfile: (id: string) => post<{ ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
   // The pool chain's actual order + each profile's breaker state.
@@ -1670,11 +1707,19 @@ export const api = {
   // ---- intercept pending (ask) ----
   interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
-  interceptDecide: (id: number, decision: "allowed" | "denied") =>
-    post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
+  interceptDecide: (id: number, decision: "allowed" | "denied", allowEgress = false) =>
+    post<{ ok: boolean; egress_granted?: string[]; egress_error?: string }>(`/intercept/pending/${id}/decide`, {
+      decision,
+      ...(allowEgress ? { allow_egress: true } : {}),
+    }),
   // 200 even on partial failure: each id carries its own ok/error.
-  interceptBatchDecide: (ids: number[], decision: "allowed" | "denied") =>
-    post<import("@/lib/types").InterceptBatchDecideResult>("/intercept/pending/batch-decide", { ids, decision }),
+  // allow_egress writes task scope only for target approvals in this batch.
+  interceptBatchDecide: (ids: number[], decision: "allowed" | "denied", allowEgress = false) =>
+    post<import("@/lib/types").InterceptBatchDecideResult>("/intercept/pending/batch-decide", {
+      ids,
+      decision,
+      ...(allowEgress ? { allow_egress: true } : {}),
+    }),
   // No body: the server derives the rule from the stored request, which stays pending.
   interceptAlwaysAllow: (id: number) =>
     post<{ rule: InterceptRule; created: boolean }>(`/intercept/pending/${id}/always-allow`),

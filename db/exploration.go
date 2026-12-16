@@ -276,7 +276,7 @@ func checkAnchorAssets(tx *sql.Tx, ids []int64) error {
 		return closeErr
 	}
 	if missing := missingAnchorAssetIDs(ids, found); len(missing) != 0 {
-		return fmt.Errorf("asset IDs do not exist: %v; use existing IDs or register the assets first", missing)
+		return fmt.Errorf("asset IDs do not exist: %v; use IDs from coverage.task_assets in graph_overview or from list_assets, or register the assets with insert_assets first; never number assets yourself", missing)
 	}
 	return nil
 }
@@ -902,6 +902,24 @@ WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, l
 	return scanNodes(rows)
 }
 
+// ListActiveFindings lists finding nodes for the exploration newest first while
+// excluding nodes whose standalone findings row is archived. The archive filter
+// runs before LIMIT so archived rows cannot hide older active findings.
+func (s *ExplorationStore) ListActiveFindings(limit int) ([]*Node, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes n
+WHERE n.exploration_id=$1 AND n.kind=$2
+AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.node_id=n.id AND f.archived_at IS NOT NULL)
+ORDER BY n.id DESC LIMIT $3`, s.expID, KindFinding, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanNodes(rows)
+}
+
 // ListByKindPage returns one newest-first page of nodes of a kind for reverse
 // pagination: up to `limit` nodes with id < `before` (before<=0 = the newest page).
 // hasMore reports whether still-older nodes exist, so a client (e.g. the worker
@@ -1417,7 +1435,13 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='paused'`, id, s.e
 // touches the row only while token is the running intent's current unclaim
 // token; otherwise it returns ErrIntentClaimLost and writes nothing.
 func (s *ExplorationStore) HeartbeatIntentClaim(id int64, token string) error {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET last_heartbeat_at=now()
+	return s.HeartbeatIntentClaimContext(context.Background(), id, token)
+}
+
+// HeartbeatIntentClaimContext is HeartbeatIntentClaim bounded by ctx, so a
+// hung statement cannot stall the caller past its deadline.
+func (s *ExplorationStore) HeartbeatIntentClaimContext(ctx context.Context, id int64, token string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE exploration_nodes SET last_heartbeat_at=now()
 WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running' AND unclaim_token=$3`, id, s.expID, token)
 	if err != nil {
 		return err
@@ -1805,7 +1829,7 @@ const taskListMetricsQuery = `
 			       COUNT(*) FILTER (WHERE severity='medium')   AS medium,
 			       COUNT(*) FILTER (WHERE severity='low')      AS low
 			FROM findings
-			WHERE task_id=task.id
+			WHERE task_id=task.id AND archived_at IS NULL
 		) finding_metrics ON true
 		WHERE task.deleted_at IS NULL`
 

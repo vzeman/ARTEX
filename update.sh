@@ -79,7 +79,19 @@ ensure_runner_token(){
 
 # ── Optional: sync the repo to the latest code (compose/scripts/local build sources all update through it) ───────
 sync_repo(){
-  [ -d .git ] && command -v git >/dev/null 2>&1 || { warn "not a git working copy, skipping git pull"; return 0; }
+  # Linked worktrees have a .git file. Require the marker here, so a source
+  # archive nested inside some other checkout never pulls that checkout.
+  if ! command -v git >/dev/null 2>&1 || [ ! -e .git ]; then
+    warn "not a git working copy, skipping git pull"
+    return 0
+  fi
+  # An inherited GIT_DIR or GIT_WORK_TREE would point git at another repository.
+  local variable
+  for variable in $(git rev-parse --local-env-vars 2>/dev/null); do unset "$variable"; done
+  # The marker is here, so a failure is real (dubious ownership, for example).
+  # Do not rebuild the old tree as if there was nothing to pull.
+  git rev-parse --is-inside-work-tree >/dev/null \
+    || die "git cannot use this checkout; fix the error above, then run update.sh again"
   if [ "$(ask 'Pull the latest code (git pull --ff-only)? (y/n)' y)" = y ]; then
     if ! git pull --ff-only; then
       # Continuing would rebuild the OLD tree and still print "Build complete":

@@ -31,6 +31,7 @@ import type {
   TaskLLMResolution,
   TaskScopeRow,
   TaskTemplate,
+  TemplateGoal,
   TrafficEvidenceRole,
   TrafficEvidenceSnapshot,
 } from "../types";
@@ -72,6 +73,7 @@ export function getMockTargetGatePosture(
 }
 const mockFindings = structuredClone(D.findings);
 const mockLLMRecords = structuredClone(D.llmRecords);
+const mockProfileTimeouts = new Map(D.llmProfiles.map((p) => [Number(p.id), p.request_timeout_seconds ?? 0]));
 const mockTaskTemplates = structuredClone(D.taskTemplates);
 const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
@@ -499,7 +501,10 @@ function mockAssetMatchesDSL(asset: Asset, dsl: string): boolean {
 // mockFilterFindings applies the findings page's common filters (severity/status/type/task/keyword); asset
 // subtree filtering goes through mockApplyAssetScope — the same division of labor as the backend FindingFilter.where().
 function mockFilterFindings(q: URLSearchParams): (typeof mockFindings)[number][] {
-  let list = mockFindings.filter((finding) => mockFindingMatchesQuery(finding, q.get("q")));
+  const archived = q.get("archived") === "1";
+  let list = mockFindings.filter(
+    (finding) => Boolean(finding.archived) === archived && mockFindingMatchesQuery(finding, q.get("q")),
+  );
   const severity = q.get("severity");
   const status = q.get("status");
   const vulnclass = q.get("vulnclass");
@@ -1026,6 +1031,19 @@ function normalizedTemplateName(value: unknown): string {
     .join(" ");
 }
 
+function normalizedTemplateGoals(value: unknown): TemplateGoal[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => {
+      const goal = (item ?? {}) as Record<string, unknown>;
+      return {
+        text: String(goal.text ?? "").trim(),
+        vulnclass: String(goal.vulnclass ?? "").trim() || undefined,
+      };
+    })
+    .filter((goal) => goal.text !== "");
+}
+
 function parseBody(body?: BodyInit | null): Record<string, unknown> {
   if (typeof body !== "string") return {};
   try {
@@ -1364,6 +1382,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       name,
       description,
       goal,
+      goals: normalizedTemplateGoals(b.goals),
       created_at: now,
       updated_at: now,
     };
@@ -1387,6 +1406,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     template.name = name;
     template.description = description;
     template.goal = goal;
+    if (Array.isArray(b.goals)) template.goals = normalizedTemplateGoals(b.goals);
     template.updated_at = new Date().toISOString();
     mockTaskTemplates.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id);
     return template;
@@ -1721,7 +1741,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // ── stats ──
   if (path === "/stats") {
-    return D.stats(task, { tasks: mockTasks, findings: mockFindings, activeTask: mockActiveTask });
+    return D.stats(task, {
+      tasks: mockTasks,
+      findings: mockFindings.filter((f) => !f.archived),
+      activeTask: mockActiveTask,
+    });
   }
 
   // ── assets ──
@@ -1961,6 +1985,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── exploration ──
   if (path === "/exploration/frontier") return D.frontier;
   if (path === "/exploration/findings/stats") {
+    const activeFindings = mockFindings.filter((f) => !f.archived);
+    // Filter options include archived findings; the numeric cards stay active-only.
     const vulnclasses = Array.from(new Set(mockFindings.map((f) => f.vulnclass))).sort();
     // "By task" dropdown: tasks with findings + description + count (mock task ids are strings, used directly as ids).
     const taskMap = new Map<string, { name: string; description: string; count: number }>();
@@ -1977,14 +2003,14 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
     const tasks = Array.from(taskMap, ([id, v]) => ({ id, name: v.name, description: v.description, count: v.count }));
     return {
-      total: mockFindings.length,
-      pending: mockFindings.filter((f) => f.status === "pending").length,
-      submitted: mockFindings.filter((f) => (f.report_state ?? "none") === "submitted").length,
-      accepted: mockFindings.filter((f) => f.report_state === "accepted").length,
-      critical: mockFindings.filter((f) => f.severity === "critical").length,
-      high: mockFindings.filter((f) => f.severity === "high").length,
-      medium: mockFindings.filter((f) => f.severity === "medium").length,
-      low: mockFindings.filter((f) => f.severity === "low").length,
+      total: activeFindings.length,
+      pending: activeFindings.filter((f) => f.status === "pending").length,
+      submitted: activeFindings.filter((f) => (f.report_state ?? "none") === "submitted").length,
+      accepted: activeFindings.filter((f) => f.report_state === "accepted").length,
+      critical: activeFindings.filter((f) => f.severity === "critical").length,
+      high: activeFindings.filter((f) => f.severity === "high").length,
+      medium: activeFindings.filter((f) => f.severity === "medium").length,
+      low: activeFindings.filter((f) => f.severity === "low").length,
       vulnclasses,
       tasks,
     };
@@ -2212,6 +2238,28 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     // List: GET /traffic
     return mockTrafficSummary(findingID);
   }
+  // Archive hides a finding from the active list while keeping its evidence; restore brings it back.
+  if (
+    seg[0] === "exploration" &&
+    seg[1] === "findings" &&
+    seg.length === 4 &&
+    (seg[3] === "archive" || seg[3] === "restore") &&
+    m === "POST"
+  ) {
+    const index = mockFindings.findIndex((x) => x.id === seg[2]);
+    if (index < 0) throw new ApiError("finding not found", 404);
+    const finding = mockFindings[index];
+    const taskArchive = finding.task_id
+      ? mockTaskArchives.find(
+          (item) => item.task_id === mockArchiveTaskID(String(finding.task_id)) && item.state !== "archive_failed",
+        )
+      : undefined;
+    if (taskArchive) throw new ApiError("task archive state does not allow this operation", 409);
+    const archived = seg[3] === "archive";
+    finding.archived = archived;
+    const seedIndex = D.findings.findIndex((item) => item.id === finding.id);
+    return { archived, id: seedIndex >= 0 ? seedIndex + 1 : 0 };
+  }
   // Single finding: GET detail / PATCH status/severity/name/class (the demo mutates the in-memory object directly).
   if (seg[0] === "exploration" && seg[1] === "findings" && seg.length === 3 && seg[2] !== "stats") {
     const f = mockFindings.find((x) => x.id === seg[2]);
@@ -2251,14 +2299,17 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       const owner = mockTasks.find((item) => item.id === task);
       const sources = new Set(owner?.source_task_ids ?? []);
       return mockFindings
-        .filter((f) => f.task_id === task || (!!f.task_id && sources.has(f.task_id)))
+        .filter((f) => !f.archived && (f.task_id === task || (!!f.task_id && sources.has(f.task_id))))
         .map((f) => ({
           ...withFid(f),
           ...(f.task_id !== task ? { inherited: true, source_task_id: f.task_id } : {}),
         }));
     }
     // Global: with page/limit → a pagination object; otherwise a bare array (dashboard).
-    if (!q.has("page") && !q.has("limit")) return mockFindings.map(withFid);
+    if (!q.has("page") && !q.has("limit")) {
+      const archived = q.get("archived") === "1";
+      return mockFindings.filter((f) => Boolean(f.archived) === archived).map(withFid);
+    }
     const sev = { critical: 4, high: 3, medium: 2, low: 1 } as const;
     const list = mockApplyAssetScope(mockFilterFindings(q), q.get("asset_scope"));
     list.sort((a, b) =>
@@ -2382,10 +2433,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     ssrfVerificationURL = String(b.url ?? "");
     return { url: ssrfVerificationURL };
   }
-  if (path === "/settings" && m === "GET") return D.settings;
-  if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
+  if (path === "/settings" && m === "GET") return mockSettings();
+  if (path === "/settings" && m === "PUT") return mockSettings(b);
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
   if (path === "/settings/global-proxy/test") return { ok: true, latency_ms: 120, ip: "203.0.113.7" };
+  if (seg[0] === "proxy-pool") return mockProxyPool(m, seg, b);
   if (path === "/settings/python/detect") return { python_interpreter: "/usr/bin/python3" };
   if (path === "/chat")
     return {
@@ -2424,10 +2476,27 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (path === "/llm" && m === "GET") return D.llmConfig;
   if (path === "/llm" && m === "POST") return { ok: true };
-  if (path === "/llm/test")
-    return { ok: true, latency_ms: 128, model: String(b.model ?? "claude-opus-4-8"), reply: "OK" };
-  if (path === "/llm/profiles" && m === "GET") return { profiles: D.llmProfiles };
-  if (path === "/llm/profiles" && m === "POST") return { id: Number(b.id) || 3 };
+  if (path === "/llm/profiles" && m === "GET") {
+    const profiles = D.llmProfiles.map((p) => ({
+      ...p,
+      request_timeout_seconds: mockProfileTimeouts.get(Number(p.id)),
+    }));
+    return { profiles };
+  }
+  if (m === "POST" && (path === "/llm/test" || path === "/llm/profiles")) {
+    const testing = path === "/llm/test";
+    const profileId = Number(testing ? b.profile_id : b.id);
+    const seconds = b.request_timeout_seconds ?? mockProfileTimeouts.get(profileId) ?? 0;
+    const request_timeout_seconds = Math.min(86400, Math.max(-1, Math.trunc(Number(seconds))));
+    if (testing) {
+      const stored = D.llmProfiles.find((p) => Number(p.id) === profileId);
+      const model = String(b.model ?? stored?.model ?? "claude-opus-4-8");
+      return { ok: true, latency_ms: 128, model, reply: "OK", request_timeout_seconds };
+    }
+    const id = profileId || Math.max(0, ...mockProfileTimeouts.keys()) + 1;
+    mockProfileTimeouts.set(id, request_timeout_seconds);
+    return { id, request_timeout_seconds };
+  }
   if (path === "/llm/profiles/active") return { ok: true };
   if (path === "/llm/pool" && m === "GET") return D.llmPool;
   if (path === "/llm/pool/reset")
@@ -2589,6 +2658,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       detail.execution_status = b.decision === "allowed" ? "unknown" : "not_executed";
       detail.output = b.decision === "allowed" ? "Demo mode did not execute the tool." : "";
     }
+    if (b.allow_egress && b.decision === "allowed") {
+      if (row.decision_source === "target" && row.task_id) return { ok: true, egress_granted: ["app.example.com"] };
+      return { ok: true, egress_granted: [] };
+    }
     return { ok: true };
   }
   if (seg[0] === "intercept" && seg[1] === "history" && seg.length === 3) {
@@ -2603,7 +2676,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const decisionSource = q.get("decision_source") || "";
     if (status && !["pending", "allowed", "denied", "timeout"].includes(status))
       throw new Error("invalid approval status");
-    if (decisionSource && !["model", "rule", "unknown"].includes(decisionSource))
+    if (decisionSource && !["model", "rule", "target", "unknown"].includes(decisionSource))
       throw new Error("invalid decision source");
     const decidedBy = q.get("decided_by") || "";
     if (decidedBy && !["human", "rule", "model", "system", "turbo"].includes(decidedBy))
@@ -2671,3 +2744,126 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 }
 
 let ssrfVerificationURL = "";
+
+// Proxy pool (#545), in memory. Like the server, it never returns an address.
+type MockPoolEntry = import("@/lib/types").ProxyPoolEntry;
+const mockPool: MockPoolEntry[] = [];
+const mockPoolAddresses = new WeakMap<MockPoolEntry, string>();
+
+// Like the server's NormalizeProxyAddress: scheme and host in lower case and
+// the default port made explicit, so "http://h" and "http://h:80" are the same
+// address. Anything that does not parse is kept as typed.
+function mockNormalizeProxyAddress(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    const u = new URL(trimmed);
+    const scheme = u.protocol.slice(0, -1).toLowerCase();
+    const defaults: Record<string, string> = { http: "80", https: "443", socks5: "1080" };
+    if (!(scheme in defaults)) return trimmed;
+    const user = u.username ? `${u.username}${u.password ? `:${u.password}` : ""}@` : "";
+    const port = String(Number(u.port || defaults[scheme]));
+    return `${scheme}://${user}${u.hostname.toLowerCase()}:${port}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+// The handshake a reachability check reports, by scheme, as the server does.
+function mockHandshake(address: string): "tcp" | "tls" | "socks5" | "socks5_auth" {
+  if (address.startsWith("http://")) return "tcp";
+  if (address.startsWith("https://")) return "tls";
+  return address.includes("@") ? "socks5_auth" : "socks5";
+}
+let mockPoolNextID = 1;
+let mockGlobalProxySet = false;
+let mockCheckURLSet = false;
+
+// Settings with the pool's view, masked like the server's: a global proxy saved
+// here deactivates the pool, and a masked value sent back keeps the stored one.
+function mockSettings(patch?: Record<string, unknown>): unknown {
+  const masked = (v: unknown) =>
+    String(v ?? "")
+      .trim()
+      .startsWith("__masked__");
+  if (patch && "global_proxy" in patch && !masked(patch.global_proxy)) {
+    mockGlobalProxySet = String(patch.global_proxy ?? "").trim() !== "";
+    for (const x of mockPool) x.active = false;
+  }
+  if (patch && "proxy_check_url" in patch && !masked(patch.proxy_check_url)) {
+    mockCheckURLSet = String(patch.proxy_check_url ?? "").trim() !== "";
+  }
+  const active = mockPool.find((x) => x.active);
+  const { global_proxy: _gp, proxy_check_url: _cu, ...rest } = patch ?? {};
+  return {
+    ...D.settings,
+    ...rest,
+    global_proxy: mockGlobalProxySet || active ? "__masked__" : "",
+    global_proxy_pool_entry: active ? { id: active.id, label: active.label } : null,
+    proxy_check_url: mockCheckURLSet ? "__masked__" : "",
+    proxy_check_url_set: mockCheckURLSet,
+  };
+}
+
+function mockProxyPool(m: string, seg: string[], b: Record<string, unknown>): unknown {
+  const now = new Date().toISOString();
+  if (seg.length === 1 && m === "GET") return structuredClone({ entries: mockPool });
+  if (seg.length === 1 && m === "POST") {
+    const e: MockPoolEntry = {
+      id: mockPoolNextID++,
+      label: String(b.label ?? "").trim(),
+      address: "__masked__",
+      address_set: true,
+      enabled: b.enabled !== false,
+      active: false,
+      egress_ip: null,
+      last_check_at: null,
+      last_check_ok: null,
+      created_at: now,
+      updated_at: now,
+    };
+    mockPoolAddresses.set(e, mockNormalizeProxyAddress(String(b.address ?? "")));
+    mockPool.push(e);
+    return structuredClone(e);
+  }
+  const e = mockPool.find((x) => x.id === Number(seg[1]));
+  if (!e) throw new Error("proxy pool entry not found");
+  const applied = { saved: true, recorder: "ok", browser_sync: "skipped", agents: "ok" } as const;
+  if (seg.length === 2 && m === "PATCH") {
+    if (b.enabled === false && e.active) throw new Error("the active proxy pool entry cannot be disabled or deleted");
+    if (typeof b.label === "string") e.label = b.label.trim();
+    if (typeof b.enabled === "boolean") e.enabled = b.enabled;
+    const typed = typeof b.address === "string" ? b.address.trim() : "";
+    const address = typed === "" || typed.startsWith("__masked__") ? "" : mockNormalizeProxyAddress(typed);
+    const moved = address !== "" && address !== mockPoolAddresses.get(e);
+    if (moved) {
+      mockPoolAddresses.set(e, address);
+      e.egress_ip = null;
+      e.last_check_at = null;
+      e.last_check_ok = null;
+    }
+    e.updated_at = now;
+    return structuredClone(moved && e.active ? { ...e, applied } : e);
+  }
+  if (seg.length === 2 && m === "DELETE") {
+    if (e.active) throw new Error("the active proxy pool entry cannot be disabled or deleted");
+    mockPool.splice(mockPool.indexOf(e), 1);
+    return { deleted: e.id };
+  }
+  if (seg[2] === "activate" && m === "POST") {
+    if (!e.enabled) throw new Error("a disabled proxy pool entry cannot be activated");
+    for (const x of mockPool) x.active = x === e;
+    mockGlobalProxySet = true;
+    return structuredClone({ ...e, applied });
+  }
+  if (seg[2] === "check" && m === "POST") {
+    const egressIP = mockCheckURLSet ? "203.0.113.7" : null;
+    const check: NonNullable<MockPoolEntry["check"]> = egressIP
+      ? { ok: true, mode: "echo", egress_ip: egressIP, latency_ms: 85 }
+      : { ok: true, mode: "reachability", handshake: mockHandshake(mockPoolAddresses.get(e) ?? ""), latency_ms: 85 };
+    e.egress_ip = egressIP;
+    e.last_check_at = now;
+    e.last_check_ok = check.ok;
+    return structuredClone({ ...e, check });
+  }
+  throw new Error("mock: unsupported proxy pool route");
+}

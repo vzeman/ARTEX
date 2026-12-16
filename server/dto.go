@@ -399,6 +399,7 @@ type FindingDTO struct {
 	TaskDescription string            `json:"task_description,omitempty"`
 	SourceTaskID    string            `json:"source_task_id,omitempty"`
 	Inherited       bool              `json:"inherited,omitempty"`
+	Archived        bool              `json:"archived,omitempty"`
 	Assets          []FindingAssetDTO `json:"assets,omitempty"`
 	TS              string            `json:"ts"`
 }
@@ -494,6 +495,9 @@ func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int
 		d.TaskID = taskID
 		d.TaskDescription = description
 		if m, ok := meta[n.ID]; ok {
+			if m.Archived {
+				continue
+			}
 			d.FindingID = i64s(m.ID)
 			d.Status = m.Status
 			d.TrafficCount = m.TrafficCount
@@ -542,6 +546,7 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Summary:     f.Summary,
 		Evidence:    f.Evidence,
 		Report:      f.Report,
+		Archived:    f.Archived,
 		TS:          rfc3339(f.CreatedAt),
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
@@ -699,7 +704,9 @@ type LLMProfileDTO struct {
 	// request field name it uses (''=max_tokens | 'max_completion_tokens', only meaningful for the openai format).
 	MaxTokens      int    `json:"max_tokens"`
 	MaxTokensField string `json:"max_tokens_field"`
-	ExtraBody      string `json:"extra_body"`
+	// LLM response header and idle read timeout in seconds: 0 = inherit server limits, -1 = no timeout, >0 = seconds.
+	RequestTimeoutSeconds int    `json:"request_timeout_seconds"`
+	ExtraBody             string `json:"extra_body"`
 	// Custom session header name: when non-empty, every request carries this HTTP header,
 	// its value = the current session/intent's session id. '' = do not send. For gateways that key prompt caching/sticky routing off a session-id header.
 	SessionHeaderKey string `json:"session_header_key"`
@@ -720,31 +727,32 @@ type LLMProfileDTO struct {
 
 func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 	return LLMProfileDTO{
-		ID:               i64s(p.ID),
-		Name:             p.Name,
-		Format:           p.Format,
-		BaseURL:          p.BaseURL,
-		Proxy:            maskedSecret(p.Proxy),
-		ProxySet:         p.Proxy != "",
-		Model:            p.Model,
-		APIKeyHint:       p.APIKeyHint,
-		RatePerSecond:    p.RatePerSecond,
-		RatePerMinute:    p.RatePerMinute,
-		ContextWindowK:   p.ContextWindowK,
-		ThinkingType:     p.ThinkingType,
-		ReasoningEffort:  p.ReasoningEffort,
-		IsDefault:        p.IsDefault,
-		Priority:         p.Priority,
-		PoolExclude:      p.PoolExclude,
-		Streaming:        p.Streaming,
-		MaxTokens:        p.MaxTokens,
-		MaxTokensField:   p.MaxTokensField,
-		ExtraBody:        p.ExtraBody,
-		SessionHeaderKey: p.SessionHeaderKey,
-		UserAgent:        p.UserAgent,
-		CustomHeadersSet: p.CustomHeaders != "",
-		Options:          p.Options,
-		Retry:            p.Retry,
+		ID:                    i64s(p.ID),
+		Name:                  p.Name,
+		Format:                p.Format,
+		BaseURL:               p.BaseURL,
+		Proxy:                 maskedSecret(p.Proxy),
+		ProxySet:              p.Proxy != "",
+		Model:                 p.Model,
+		APIKeyHint:            p.APIKeyHint,
+		RatePerSecond:         p.RatePerSecond,
+		RatePerMinute:         p.RatePerMinute,
+		ContextWindowK:        p.ContextWindowK,
+		ThinkingType:          p.ThinkingType,
+		ReasoningEffort:       p.ReasoningEffort,
+		IsDefault:             p.IsDefault,
+		Priority:              p.Priority,
+		PoolExclude:           p.PoolExclude,
+		Streaming:             p.Streaming,
+		MaxTokens:             p.MaxTokens,
+		MaxTokensField:        p.MaxTokensField,
+		RequestTimeoutSeconds: p.RequestTimeoutSeconds,
+		ExtraBody:             p.ExtraBody,
+		SessionHeaderKey:      p.SessionHeaderKey,
+		UserAgent:             p.UserAgent,
+		CustomHeadersSet:      p.CustomHeaders != "",
+		Options:               p.Options,
+		Retry:                 p.Retry,
 
 		PriceInputPerM:      p.PriceInputPerM,
 		PriceOutputPerM:     p.PriceOutputPerM,

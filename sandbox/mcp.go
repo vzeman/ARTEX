@@ -16,6 +16,10 @@ import (
 )
 
 const MCPBridge = "/usr/local/bin/artex-mcp-bridge"
+
+// MCPCaptureCAPath is the recording proxy's CA inside an MCP container. It
+// exists only while the task's traffic is captured.
+const MCPCaptureCAPath = WorkerCaptureDir + "/" + captureCAFile
 const MCPMaxBytes = 900 << 10
 const componentMCP = "mcp"
 const labelMCPName = "artex.mcp"

@@ -64,6 +64,57 @@ See the [Landlock guide](LANDLOCK.md) for the worker filesystem policy and its s
    because they have no safe raw-socket equivalent. Logs one JSON line per connection to
    `/app/data/egress-audit/<id>/egress.jsonl` and stdout.
 
+### Task data on a named volume
+
+The runner finds the host storage for task data in this order:
+
+1. An absolute `ARTEX_HOST_WORKSPACE_ROOT` or `ARTEX_HOST_AUDIT_ROOT` value wins.
+2. Otherwise the runner reads the mounts of its own container. It uses the deepest mount over the task data root.
+3. A bind mount gives a host bind mount, as before.
+4. A named volume gives a subpath mount of that volume.
+
+The worker sees only its task directory as `/workspace`. The egress proxy sees only its audit directory as `/audit`. The capture CA directory and stdio MCP containers get the same per-task subpath. A task never receives the whole volume.
+
+Subpath mounts need Docker Engine 26 or later (Engine API 1.45). The runner refuses the task with an error in three cases. The first case is a named volume on an engine older than Docker Engine 26. The second case is no mount over the task data root in the runner container. The third case is an engine that cannot describe the runner container at that moment.
+
+## Routing worker traffic through an upstream proxy (SSH tunnel, VPN gateway)
+
+The **global proxy** in Settings applies to the panel's own traffic: the
+recording proxy, `WebFetch`, the HTTP tool and the browser MCP. It does **not**
+apply to commands in a task worker. A worker reaches the network only through
+its task's egress proxy, which dials targets directly, so with
+`ARTEX_SANDBOX=required` (the default) `curl`, `nmap`, Python and every other
+Bash command leave from the host's own address. The Settings connection test
+checks the panel path only.
+
+To send worker traffic through a tunnel or gateway, set on the **runner**:
+
+```bash
+ARTEX_EGRESS_UPSTREAM_PROXY=socks5://host.docker.internal:1080   # or http://host:3128
+```
+
+- Accepted: `socks5://`, `socks5h://` and `http://` (CONNECT), with optional
+  `user:pass@`. `https://` proxies are refused.
+- Every task's egress proxy then connects through it. The scope check, never-list,
+  DNS pinning and audit log run first and are unchanged. The proxy resolves a
+  name itself and asks the upstream to connect to the pinned address.
+- **Fail closed.** If the upstream cannot be reached, the connection is refused
+  (HTTP `502`, SOCKS5 reply `0x01`, audit decision `error`) and is never retried
+  directly. A tunnel that was not started means no worker egress, not a leak of
+  the real source address. An unparsable value stops the runner and the proxy.
+- The value is passed to the egress proxy container (visible to whoever can
+  inspect it on the Docker host, not to the worker) and is never logged with its
+  credentials. Proxy containers are recreated when the runner restarts, so restart
+  the runner after changing it.
+- The egress proxy runs in a container: `127.0.0.1` is the container itself. Reach
+  a tunnel on the host through `host.docker.internal` (Docker Desktop) or the host's
+  address on `egress-net`, and bind `ssh -D` to an address the container can reach
+  (`-D 0.0.0.0:1080` or the bridge address, not only `127.0.0.1`). Binding a SOCKS
+  port on a non-loopback address exposes it to that network: restrict it with a
+  firewall.
+- Not supported on the Kubernetes backend: the runner refuses to start with it set.
+- Not a global-proxy sync: the Settings value and this variable are independent.
+
 ## Running with the sandbox
 
 The runner, worker and proxy are part of `docker-compose.yml` and
@@ -350,6 +401,7 @@ This behavior is surfaced explicitly rather than failing silently:
 - Approving a pending target-gate request via `POST /api/intercept/pending/{id}/decide` or `POST /api/intercept/pending/batch-decide` includes `sandbox_egress_note` in the JSON response when `ARTEX_SANDBOX=required`.
 - Every sandbox egress denial from the per-task proxy (`HTTP 403`), `WebFetch`, and the shared browser states verbatim that target-gate approval only clears the tool gate and directs the operator to approve the target in Task Scope.
 - A task in Turbo mode changes none of this: Turbo accepts the target-gate request automatically, which clears the tool-call gate exactly as a click does, and worker egress still needs the operator-approved Task Scope entry or task allow rule.
+- `POST /api/intercept/pending/{id}/decide` and `POST /api/intercept/pending/batch-decide` accept `allow_egress: true` on an allow. The server then writes an operator-approved task scope row for the host that approval pinned, and for each address pinned with it, using the same writer as `POST /api/tasks/{id}/scope`. The host is taken from the stored request. A hostname is that host, and the egress policy matches that name only: a parent, a sibling, or a name under it stays denied. A suffix the operator already approved is unchanged. The flag defaults to false, a denial ignores it, and a request that is not a target approval writes nothing. The next scope read includes the new row the same way any other operator scope row is included.
 
 ### Reading the Enforced Egress View
 

@@ -576,10 +576,13 @@ func (t *ToolSet) overviewTaskFields(ctx context.Context) map[string]any {
 	// this run registers get saved back (see save_task_credential).
 	if creds := t.taskCredentialOverview(); creds != nil {
 		out["task_credentials"] = creds
-		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential; an entry with source=target was found on the target and is only for that entry's domain"
 	}
 	return out
 }
+
+// overviewTaskAssets bounds coverage.task_assets in the planner's overview.
+const overviewTaskAssets = 50
 
 func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[string]any {
 	out := t.overviewTaskFields(ctx)
@@ -873,6 +876,15 @@ func (t *ToolSet) graphOverviewDataFor(ctx context.Context, planning bool) map[s
 				// round, of limited value to planning decisions); query concrete hosts via
 				// list_assets on demand.
 				m["host_count"] = len(hosts)
+			}
+			// Real asset ids for add_intent: without them a model numbers assets
+			// itself (1, 2, 3, ...) and every intent is refused. Workers do not
+			// create intents from this overview.
+			if planning {
+				if assets, total, err := t.as.TaskLinkedAssetsForOverview(t.taskID, overviewTaskAssets); err == nil && total > 0 {
+					m["task_assets"] = assets
+					m["task_assets_total"] = total
+				}
 			}
 			if len(m) > 0 {
 				out["coverage"] = m
@@ -1559,7 +1571,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 		obj(map[string]any{
 			"intents":        map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
 			"summary":        str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
-			"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
+			"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from coverage.task_assets in graph_overview or from list_assets, not exploration node ids, and never invented numbers): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
 			"not_before":     str("Optional RFC3339 time; do not execute this intent before it is due."),
 			"parent_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new recon direction (it is automatically attached to the task's origin fact)."},
 			"priority":       intp("priority 0-10, default 5"),
@@ -3061,7 +3073,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 // ARTEX_STATEFUL_LEASE_TTL_S). Read-only; shared by planner and workers.
 func (t *ToolSet) leaseStatus() actool.CoreTool {
 	return readTool("lease_status",
-		"Inspect live per-host mutation leases for stateful targets in this task. Shows, per host, the holder intent id, acquired_at, age_seconds, last_heartbeat, last_heartbeat_age_seconds, ttl_seconds, and stale status. Read-only: if another intent holds the lease on a host you need to mutate, do read-only work, wait for it to finish, or ask the planner to kill_work the holder if stale.",
+		"Inspect live per-host mutation leases for stateful targets in this task. Shows, per host, the holder intent id and summary, acquired_at, age_seconds, last_heartbeat, last_heartbeat_age_seconds, ttl_seconds, and stale status. Read-only: if another intent holds the lease on a host you need to mutate, do read-only work, wait for it to finish, or ask the planner to kill_work the holder if stale.",
 		obj(map[string]any{
 			"host": str("optional hostname to filter to (omit to list all active host leases in this task)"),
 		}),

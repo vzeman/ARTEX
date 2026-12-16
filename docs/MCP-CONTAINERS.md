@@ -68,6 +68,42 @@ are discovered on the first task run. Standalone chat without task context
 does not start a container. Agent tools cannot create/update these runtime
 profiles; an operator registers the server through the management page.
 
+## Browser example (Playwright)
+
+The panel seeds a stdio server named `browser`. With the sandbox on it needs a
+runner profile, otherwise the MCP page shows it as unconfigured. Build the image
+on the runner's Docker engine:
+
+```sh
+docker build -f Dockerfile.mcp-rea --target browser -t artex-mcp-browser:local .
+```
+
+Add this entry to the profiles file that `ARTEX_MCP_PROFILES_FILE` names:
+
+```json
+{
+  "browser": {
+    "image": "artex-mcp-browser:local",
+    "command": "/usr/local/bin/playwright-mcp",
+    "args": ["--headless", "--browser", "chromium", "--no-sandbox", "--isolated"],
+    "memory_mib": 2048
+  }
+}
+```
+
+`--no-sandbox` turns off Chromium's own sandbox, which cannot start in a container
+without capabilities. The task container (no capabilities, read-only root file
+system, task network only) is the boundary instead.
+
+While traffic capture is on, the runner mounts the recording CA read-only into the
+MCP container, and the bridge adds it to Chromium's NSS store when the image has
+`certutil`. Turning capture on or off replaces the container on its next call.
+
+Without an own image, use the shared browser instead: set `ARTEX_SHARED_BROWSER=true`
+in `.env` and recreate the panel (see [SANDBOX.md](SANDBOX.md)). The `browser` row's
+command, arguments and environment are not used with the sandbox on; the runner
+profile is authoritative.
+
 ## Other MCP images and files
 
 The `runtime` target of `Dockerfile.mcp-rea` supplies the bridge, exec wrapper,

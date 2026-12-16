@@ -22,7 +22,7 @@ import (
 type TaskScope struct {
 	ID        int64  `json:"id"`
 	TaskID    int64  `json:"task_id"`
-	Kind      string `json:"kind"` // company|root_domain|subdomain|ip|cidr|icp|keyword|app
+	Kind      string `json:"kind"` // company|root_domain|subdomain|exact_host|ip|cidr|icp|keyword|app
 	CompanyID *int64 `json:"company_id,omitempty"`
 	// CompanyName is resolved for kind=company so callers can label a scope row
 	// without a second lookup. Empty when the row is not a company reference.
@@ -215,6 +215,59 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	return s.addScopeInternal(taskID, kind, value, reason, source, false)
 }
 
+// IsDocumentationDomain reports whether domain is, or is under, a name that RFC
+// 2606 reserves for documentation: example.com, example.net, example.org. The
+// reserved top-level domains (.test, .example, .localhost, .invalid) are not
+// listed: labs use them for real targets.
+func IsDocumentationDomain(domain string) bool {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	for _, name := range []string{"example.com", "example.net", "example.org"} {
+		if d == name || strings.HasSuffix(d, "."+name) {
+			return true
+		}
+	}
+	return false
+}
+
+// UndeclaredDocumentationDomain returns the first of domains that is a
+// documentation name no operator-approved scope row of the task covers, or "".
+// A model copies such names from its examples (#1528, #1583); as assets or scope
+// they turn into targets that do not exist. An operator who tests against one
+// declares it as scope.
+func (s *AssetStore) UndeclaredDocumentationDomain(taskID int64, domains []string) (string, error) {
+	var approved []TaskScope
+	loaded := false
+	for _, raw := range domains {
+		d := DomainKey(stripHostPort(raw))
+		if !IsDocumentationDomain(d) {
+			continue
+		}
+		if !loaded && taskID > 0 {
+			rows, err := s.ListTaskScope(taskID)
+			if err != nil {
+				return "", err
+			}
+			for _, r := range rows {
+				if r.ApprovedByOperator {
+					approved = append(approved, r)
+				}
+			}
+			loaded = true
+		}
+		covered := false
+		for _, r := range approved {
+			if r.Domain != "" && (d == r.Domain || (r.Kind != "exact_host" && strings.HasSuffix(d, "."+r.Domain))) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return d, nil
+		}
+	}
+	return "", nil
+}
+
 func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source string, approvedByOperator bool) (TaskScope, error) {
 	if source == "" {
 		source = "agent"
@@ -262,6 +315,13 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 			return ts, fmt.Errorf("invalid subdomain: %s", value)
 		}
 		ts.Domain = d
+	case "exact_host":
+		d := DomainKey(stripHostPort(value))
+		if d == "" || net.ParseIP(d) != nil || strings.ContainsAny(d, "*= \t") || strings.HasPrefix(d, ".") || strings.Contains(d, "..") {
+			return ts, fmt.Errorf("invalid exact host: %s", value)
+		}
+		ts.Domain = d
+		ts.Kind = "exact_host"
 	case "ip", "cidr":
 		v := value
 		if !strings.Contains(v, "/") {
@@ -300,7 +360,7 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 		}
 		ts.Value = pkg
 	default:
-		return ts, fmt.Errorf("unsupported kind: %s (company/root_domain/subdomain/ip/cidr/icp/keyword/app)", kind)
+		return ts, fmt.Errorf("unsupported kind: %s (company/root_domain/subdomain/exact_host/ip/cidr/icp/keyword/app)", kind)
 	}
 	if source == "agent" {
 		expanded, err := s.isScopeExpansion(taskID, ts)

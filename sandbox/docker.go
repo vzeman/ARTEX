@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -83,6 +84,15 @@ type DockerConfig struct {
 	// The worker runs as uid 10001, so it needs this supplementary group to open
 	// the device. 0 adds no group.
 	WorkerKVMGID int
+	// EgressUpstream is a proxy URL every task's egress proxy connects through
+	// (ARTEX_EGRESS_UPSTREAM_PROXY). Empty keeps the direct dial. A proxy
+	// container is recreated when the runner restarts, so a changed value
+	// reaches every task's next command.
+	EgressUpstream string
+	// Landlock is the filesystem policy mode handed to artex-exec-wrap:
+	// LandlockEnforce when empty, LandlockRequired to fail closed where the
+	// kernel cannot enforce it, or LandlockOff.
+	Landlock string
 }
 
 // captureRequest is the capture state one exec request asks for.
@@ -102,10 +112,17 @@ const captureCAFile = "ca.pem"
 var captureEnvNames = []string{"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS"}
 
 type taskContainers struct {
-	mcps            map[string]*mcpContainer // protected by cleanupMu
-	mcpEpoch        uint64                   // protected by mu; invalidates calls arriving before pause/delete
-	taskID          string
-	workerID        string
+	mcps     map[string]*mcpContainer // protected by cleanupMu
+	mcpEpoch uint64                   // protected by mu; invalidates calls arriving before pause/delete
+	taskID   string
+	workerID string
+	// workerLandlock is the policy mode the worker container was created with,
+	// from its label (empty for a worker created before the label existed).
+	// workerModeKnown is false for a task tracked without a container of ours
+	// (only tests build that state directly), so the runner does not try to
+	// reconcile a worker it never created.
+	workerLandlock  string
+	workerModeKnown bool
 	proxyID         string
 	proxyAddr       string
 	netName         string
@@ -122,6 +139,10 @@ type taskContainers struct {
 	workerCapture    bool
 	workerExtraHosts string
 	workerRecovered  bool
+	// workerStale says that Recover found the worker with /workspace on other
+	// storage than the task data. The task's next command replaces it.
+	// Protected by cleanupMu.
+	workerStale bool
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
@@ -218,14 +239,15 @@ func NewDockerBackend(cfg DockerConfig) *DockerBackend {
 	if cfg.CaptureNet == "" {
 		cfg.CaptureNet = DefaultCaptureNet
 	}
-	sock := cfg.SocketPath
-	tr := &http.Transport{
-		Proxy: nil,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
-		},
+	if cfg.Landlock == "" {
+		cfg.Landlock = LandlockEnforce
 	}
+	sock := cfg.SocketPath
+	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", sock)
+	}
+	tr := &http.Transport{Proxy: nil, DialContext: dial}
 	return &DockerBackend{
 		cfg:   cfg,
 		http:  &http.Client{Transport: tr},
@@ -256,6 +278,65 @@ func (b *DockerBackend) dockerDo(ctx context.Context, method, path string, body 
 	return resp, nil
 }
 
+// dockerExecStart starts an exec on a dedicated, never pooled connection.
+// The daemon hijacks this connection and writes raw worker output on it, so
+// it must not share transport state with pooled Docker API calls or with
+// other execs. Asking for the upgrade makes the daemon answer 101 and hand
+// the raw stream over explicitly; engines that ignore the upgrade answer
+// 200 with the same raw stream, which callers also accept. The caller owns
+// resp.Body and must close it; closing it closes the connection.
+func (b *DockerBackend) dockerExecStart(ctx context.Context, execID string) (*http.Response, error) {
+	raw, err := json.Marshal(map[string]any{"Detach": false, "Tty": false})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"http://docker/exec/"+url.PathEscape(execID)+"/start", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "tcp")
+	req.Close = true
+	// Clone the pooled transport with keep-alives off, so this connection is
+	// dialed fresh, never pooled, and never handed to another call.
+	client := b.http
+	if tr, ok := b.http.Transport.(*http.Transport); ok {
+		clone := tr.Clone()
+		clone.DisableKeepAlives = true
+		client = &http.Client{Transport: clone}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrDockerUnavailable, err)
+	}
+	// After a 101 upgrade the transport no longer watches ctx for us, and a
+	// stalled stream must still die with the exec deadline or caller cancel.
+	body := &stopOnCloseBody{ReadCloser: resp.Body}
+	body.stop = context.AfterFunc(ctx, func() { _ = body.ReadCloser.Close() })
+	resp.Body = body
+	return resp, nil
+}
+
+type stopOnCloseBody struct {
+	io.ReadCloser
+	stop func() bool
+}
+
+func (s *stopOnCloseBody) Close() error {
+	s.stop()
+	return s.ReadCloser.Close()
+}
+
+// drainClose reads a bounded remainder and closes resp.Body, so a pooled
+// connection returns clean instead of being held open until the caller
+// returns. Exec create and inspect bodies are small JSON documents.
+func drainClose(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+}
+
 // Ping verifies the Docker daemon is reachable.
 func (b *DockerBackend) Ping(ctx context.Context) error {
 	resp, err := b.dockerDo(ctx, http.MethodGet, "/_ping", nil)
@@ -282,6 +363,14 @@ func (b *DockerBackend) tmpfsOwner(ctx context.Context) string {
 		return "U"
 	}
 	return fmt.Sprintf("uid=%d,gid=%d", WorkerUID, WorkerGID)
+}
+
+// LandlockMode reports the worker filesystem policy mode this backend uses.
+func (b *DockerBackend) LandlockMode() string {
+	if b.cfg.Landlock == "" {
+		return LandlockEnforce
+	}
+	return b.cfg.Landlock
 }
 
 // WorkerCount returns the number of tracked task workers.
@@ -322,9 +411,19 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 		ID     string            `json:"Id"`
 		Labels map[string]string `json:"Labels"`
 		State  string            `json:"State"`
+		Mounts []mountPair       `json:"Mounts"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		return 0, err
+	}
+	// A worker or MCP container that mounts /workspace from other storage than
+	// the task directories (a host bind left from before the runner shared the
+	// panel's volume, for example) never sees a run directory. It is marked here,
+	// and the task's next command replaces it. When the storage cannot be read
+	// now, nothing is marked and that command reports the error.
+	workspaceRoot, rootErr := b.workspaceDataRoot(ctx)
+	stale := func(mounts []mountPair) bool {
+		return rootErr == nil && staleDataMount(mounts, "/workspace", workspaceRoot)
 	}
 	var proxies []string
 	b.mu.Lock()
@@ -346,6 +445,12 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 			tc.workerID = c.ID
 			tc.workerCapture = c.Labels[labelCaptureCA] == "1"
 			tc.workerRecovered = true
+			if stale(c.Mounts) {
+				log.Printf("[runner] recover: worker of task %s mounts /workspace from other storage than the task data; its next command replaces it", tid)
+				tc.workerStale = true
+			}
+			tc.workerLandlock = c.Labels[LabelLandlock]
+			tc.workerModeKnown = true
 		case ComponentProxy:
 			// Its scope and never-list are not known here, and a runner update
 			// may have changed them: remove it. ensureTask starts a new one at
@@ -359,6 +464,11 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 					tc.mcps = make(map[string]*mcpContainer)
 				}
 				tc.mcps[name] = &mcpContainer{id: c.ID, fingerprint: c.Labels[labelMCPConfig]}
+				if stale(c.Mounts) {
+					// No profile has an empty fingerprint, so ensureMCP replaces it.
+					log.Printf("[runner] recover: MCP %s of task %s mounts /workspace from other storage than the task data; its next call replaces it", name, tid)
+					tc.mcps[name].fingerprint = ""
+				}
 			}
 		}
 	}
@@ -412,6 +522,16 @@ func (b *DockerBackend) checkNetwork(ctx context.Context, name string, internal 
 	return nil
 }
 
+// networkPoolHint says what to do when Docker has no address range left for a
+// new network. Every task needs its own network, so no task can run until then,
+// and the daemon's message does not name a remedy.
+func networkPoolHint(body string) string {
+	if !strings.Contains(body, "address pools have been fully subnetted") && !strings.Contains(body, "available, non-overlapping IPv4 address pool") {
+		return ""
+	}
+	return " (Docker has no free network range left: remove networks you no longer use, `docker network prune` removes all that no container uses, or add a range under default-address-pools in the Docker daemon settings)"
+}
+
 func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal bool, taskID string) error {
 	if err := b.checkNetwork(ctx, name, internal, taskID); !errors.Is(err, ErrNotFound) {
 		return err
@@ -440,7 +560,7 @@ func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal
 	}
 	if cresp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(cresp.Body, 4096))
-		return fmt.Errorf("create network %s: HTTP %d: %s", name, cresp.StatusCode, string(raw))
+		return fmt.Errorf("create network %s: HTTP %d: %s%s", name, cresp.StatusCode, string(raw), networkPoolHint(string(raw)))
 	}
 	return nil
 }
@@ -778,45 +898,218 @@ type mountPair struct {
 	Source      string `json:"Source"`
 	Destination string `json:"Destination"`
 	Type        string `json:"Type"`
+	// Name is the volume name of a "volume" mount. It is empty for other types.
+	Name string `json:"Name"`
+	// Subpath is the path inside the volume that a "volume" mount exposes. The
+	// engine reports it in HostConfig.Mounts only, so inspectSelf copies it here.
+	Subpath string `json:"-"`
 }
 
-// selfMounts inspects the runner's own container (by hostname) via the Docker API
-// and returns its bind mounts. It returns nil when not running in a container or on
-// any API error, so callers fall back to their configured paths.
-func (b *DockerBackend) selfMounts(ctx context.Context) []mountPair {
+// inspectSelf asks the engine for the mounts of the runner's own container,
+// which it finds by hostname. containerized is false when the engine knows no
+// such container: the runner then runs on the host, and its paths are host
+// paths. Every other failure is an error, so that a caller never mistakes a
+// transient engine error for a runner that is not in a container.
+func (b *DockerBackend) inspectSelf(ctx context.Context) (mounts []mountPair, containerized bool, err error) {
 	hostname, err := os.Hostname()
 	if err != nil || hostname == "" {
-		return nil
+		return nil, false, nil
 	}
 	resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(hostname)+"/json", nil)
 	if err != nil {
-		return nil
+		return nil, false, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return nil, false, fmt.Errorf("%w: inspect runner container: HTTP %d", ErrDockerUnavailable, resp.StatusCode)
 	}
 	var info struct {
-		Mounts []mountPair `json:"Mounts"`
+		Mounts     []mountPair `json:"Mounts"`
+		HostConfig struct {
+			Mounts []struct {
+				Target        string `json:"Target"`
+				VolumeOptions struct {
+					Subpath string `json:"Subpath"`
+				} `json:"VolumeOptions"`
+			} `json:"Mounts"`
+		} `json:"HostConfig"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&info) != nil {
-		return nil
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return nil, false, fmt.Errorf("%w: inspect runner container: %v", ErrDockerUnavailable, err)
 	}
-	return info.Mounts
-}
-
-// hostPathForDest returns the host Source of the runner's own bind mount whose
-// Destination equals dest (cleaned), or "" if there is none. Only bind mounts are
-// considered: a volume or tmpfs Source is not a host path the daemon would bind the
-// same way for a worker.
-func (b *DockerBackend) hostPathForDest(ctx context.Context, dest string) string {
-	clean := filepath.Clean(dest)
-	for _, m := range b.selfMounts(ctx) {
-		if m.Type == "bind" && filepath.Clean(m.Destination) == clean && m.Source != "" {
-			return m.Source
+	for i := range info.Mounts {
+		for _, spec := range info.HostConfig.Mounts {
+			if filepath.Clean(spec.Target) == filepath.Clean(info.Mounts[i].Destination) {
+				info.Mounts[i].Subpath = spec.VolumeOptions.Subpath
+			}
 		}
 	}
-	return ""
+	return info.Mounts, true, nil
+}
+
+// selfMounts returns the mounts of the runner's own container for the callers
+// that only build a policy from them. It returns nil when the runner is not in
+// a container or on any API error, so those callers keep their configured paths.
+func (b *DockerBackend) selfMounts(ctx context.Context) []mountPair {
+	mounts, _, _ := b.inspectSelf(ctx)
+	return mounts
+}
+
+// dataRoot says how the engine reaches one of the runner's task data roots (the
+// workspace root or the audit root), so that a task container can mount a path
+// below it. Exactly one of hostPath and volume is set.
+type dataRoot struct {
+	hostPath string // host directory to bind
+	volume   string // named volume that holds the root
+	subpath  string // path of the root inside volume; "" when the volume is the root
+}
+
+// errUnmountedRoot reports a task data root that no mount of the runner's
+// container backs. A path in the runner's own filesystem is not a path the
+// engine can give to another container, so the task fails closed.
+var errUnmountedRoot = errors.New("task data root is not backed by a mount of the runner container")
+
+// deepestMount returns the mount whose destination is local or the nearest
+// directory above it, and the path of local below that destination ("." when
+// they are equal). A deeper mount hides a shallower one, as in the mount table
+// of the container.
+func deepestMount(mounts []mountPair, local string) (found mountPair, rel string, ok bool) {
+	local = filepath.Clean(local)
+	deepest := -1
+	for _, m := range mounts {
+		dest := filepath.Clean(m.Destination)
+		below, err := filepath.Rel(dest, local)
+		if err != nil || !filepath.IsLocal(below) {
+			continue
+		}
+		if len(dest) > deepest {
+			found, rel, ok, deepest = m, below, true, len(dest)
+		}
+	}
+	return found, rel, ok
+}
+
+// resolveDataRoot finds the storage behind local, one of the runner's task data
+// roots. hostField is the configured host path of that root and envName the
+// variable that sets it. An absolute configured path wins. Otherwise the mount
+// of the runner's own container that holds local decides: a bind gives a host
+// path, a named volume gives the volume. The panel writes each run directory
+// into that same storage, so a task container must mount it and nothing else.
+func (b *DockerBackend) resolveDataRoot(ctx context.Context, hostField *string, local, envName string) (dataRoot, error) {
+	configured := b.hostRoot(hostField)
+	if filepath.IsAbs(configured) && configured != local {
+		return dataRoot{hostPath: configured}, nil
+	}
+	mounts, containerized, err := b.inspectSelf(ctx)
+	if err != nil {
+		return dataRoot{}, err
+	}
+	if !containerized {
+		if abs, err := filepath.Abs(configured); err == nil {
+			configured = abs
+		}
+		return dataRoot{hostPath: configured}, nil
+	}
+	m, rel, ok := deepestMount(mounts, local)
+	switch {
+	case ok && m.Type == "bind" && m.Source != "":
+		hostPath := filepath.Join(m.Source, rel)
+		b.setHostRoot(hostField, hostPath)
+		return dataRoot{hostPath: hostPath}, nil
+	case ok && m.Type == "volume" && m.Name != "":
+		return dataRoot{volume: m.Name, subpath: path.Join(m.Subpath, filepath.ToSlash(rel))}, nil
+	}
+	return dataRoot{}, fmt.Errorf("%w: mount %s into the runner, or set %s to its host path", errUnmountedRoot, local, envName)
+}
+
+// requireVolumeSubpath fails unless the engine honours Mount.VolumeOptions.Subpath
+// (Engine API 1.45, Docker Engine 26). An older engine ignores the field and
+// mounts the whole volume, which would give one task the data of every task.
+func (b *DockerBackend) requireVolumeSubpath(ctx context.Context) error {
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/version", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var version struct {
+		APIVersion string `json:"ApiVersion"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&version) != nil {
+		return fmt.Errorf("%w: read engine version: HTTP %d", ErrDockerUnavailable, resp.StatusCode)
+	}
+	var major, minor int
+	if n, _ := fmt.Sscanf(version.APIVersion, "%d.%d", &major, &minor); n != 2 || major < 1 || (major == 1 && minor < 45) {
+		return fmt.Errorf("task data is on a named volume, which needs Docker Engine 26 or later (API 1.45), and this engine reports API %q: upgrade the engine, or set ARTEX_HOST_WORKSPACE_ROOT and ARTEX_HOST_AUDIT_ROOT to host paths", version.APIVersion)
+	}
+	return nil
+}
+
+// mountData adds to hostCfg the mount of rel, a path below root, at target. A
+// host-backed root gives a bind. A volume-backed root gives a mount of the
+// volume that Subpath limits to rel, so the container sees that path and not the
+// rest of the volume. rel must name a path strictly below the root: the root
+// itself holds the data of every task.
+func (b *DockerBackend) mountData(ctx context.Context, hostCfg map[string]any, root dataRoot, rel, target string, readOnly bool) error {
+	if !filepath.IsLocal(rel) || filepath.Clean(rel) == "." {
+		return fmt.Errorf("refusing to mount %q of a task data root at %s", rel, target)
+	}
+	if root.volume == "" {
+		mode := "rw"
+		if readOnly {
+			mode = "ro"
+		}
+		binds, _ := hostCfg["Binds"].([]string)
+		hostCfg["Binds"] = append(binds, filepath.Join(root.hostPath, rel)+":"+target+":"+mode)
+		return nil
+	}
+	if err := b.requireVolumeSubpath(ctx); err != nil {
+		return err
+	}
+	mounts, _ := hostCfg["Mounts"].([]map[string]any)
+	hostCfg["Mounts"] = append(mounts, map[string]any{
+		"Type":     "volume",
+		"Source":   root.volume,
+		"Target":   target,
+		"ReadOnly": readOnly,
+		"VolumeOptions": map[string]any{
+			"NoCopy":  true,
+			"Subpath": path.Join(root.subpath, filepath.ToSlash(rel)),
+		},
+	})
+	return nil
+}
+
+// staleDataMount reports whether a recovered container mounts target from other
+// storage than root. Only the kind of the mount and the volume name are
+// compared, so another spelling of one host path never replaces a healthy
+// container. A container with no mount at target is not stale.
+func staleDataMount(mounts []mountPair, target string, root dataRoot) bool {
+	for _, m := range mounts {
+		if filepath.Clean(m.Destination) != target {
+			continue
+		}
+		if root.volume != "" {
+			return m.Type != "volume" || m.Name != root.volume
+		}
+		return m.Type != "bind"
+	}
+	return false
+}
+
+// hostPathForDest returns the host path behind dest when a bind mount of the
+// runner's own container holds it, or "" if none does. The mount may sit at dest
+// or above it, as resolveDataRoot reads it, so the refused roots of the extra
+// bind policy name the same host directories that the task containers mount.
+// Only bind mounts count: a volume or tmpfs Source is not a host path.
+func (b *DockerBackend) hostPathForDest(ctx context.Context, dest string) string {
+	m, rel, ok := deepestMount(b.selfMounts(ctx), dest)
+	if !ok || m.Type != "bind" || m.Source == "" {
+		return ""
+	}
+	return filepath.Join(m.Source, rel)
 }
 
 func (b *DockerBackend) resolveHostWorkspaceRoot(ctx context.Context) string {
@@ -939,16 +1232,20 @@ func (b *DockerBackend) buildExtraBindPolicy(ctx context.Context) extraBindPolic
 	return p
 }
 
-func (b *DockerBackend) hostTaskDir(ctx context.Context, taskID string) string {
-	return filepath.Join(b.resolveHostWorkspaceRoot(ctx), taskID)
+// workspaceDataRoot is the storage behind the workspace root, which holds one
+// directory for each task.
+func (b *DockerBackend) workspaceDataRoot(ctx context.Context) (dataRoot, error) {
+	return b.resolveDataRoot(ctx, &b.cfg.HostWorkspaceRoot, b.cfg.WorkspaceRoot, "ARTEX_HOST_WORKSPACE_ROOT")
+}
+
+// auditDataRoot is the storage behind the audit root, which holds the audit
+// directory of each task, the capture CA directories and the resolver file.
+func (b *DockerBackend) auditDataRoot(ctx context.Context) (dataRoot, error) {
+	return b.resolveDataRoot(ctx, &b.cfg.HostAuditRoot, b.cfg.AuditRoot, "ARTEX_HOST_AUDIT_ROOT")
 }
 
 func (b *DockerBackend) localTaskDir(taskID string) string {
 	return filepath.Join(b.cfg.WorkspaceRoot, taskID)
-}
-
-func (b *DockerBackend) hostAuditDir(ctx context.Context, taskID string) string {
-	return filepath.Join(b.resolveHostAuditRoot(ctx), taskID)
 }
 
 func (b *DockerBackend) localAuditDir(taskID string) string {
@@ -959,13 +1256,13 @@ func (b *DockerBackend) localAuditDir(taskID string) string {
 // the runner writes, next to the per-task audit directories: "_capture-ca"
 // cannot be a task id. The worker mounts its own task's directory read-only;
 // the proxy's audit mount never includes it.
-func (b *DockerBackend) hostCaptureDir(ctx context.Context, taskID string) string {
-	return filepath.Join(b.resolveHostAuditRoot(ctx), "_capture-ca", taskID)
+func (b *DockerBackend) localCaptureDir(taskID string) string {
+	return filepath.Join(b.cfg.AuditRoot, captureDirName, taskID)
 }
 
-func (b *DockerBackend) localCaptureDir(taskID string) string {
-	return filepath.Join(b.cfg.AuditRoot, "_capture-ca", taskID)
-}
+// captureDirName is the runner-only directory, under the audit root, of the
+// capture CA directories of the tasks.
+const captureDirName = "_capture-ca"
 
 // taskResolverFile renders the per-task resolver file bound into the egress
 // proxy under gVisor. Docker's Dns option only feeds the embedded resolver
@@ -1312,6 +1609,29 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.workerExtraHosts = ""
 		tc.workerRecovered = false
 	}
+	// A worker on other storage than the task data never sees a run directory:
+	// replace it. When the removal fails, the mark stays and the next command
+	// tries again.
+	if tc.workerStale {
+		if err := b.removeContainer(ctx, tc.workerID); err != nil {
+			return nil, err
+		}
+		tc.workerID = ""
+		tc.workerStale = false
+	}
+	// The policy mode is part of the worker's contract. A worker created under
+	// another mode - including one created before this runner recorded the mode,
+	// or the earlier of two runner restarts - may hold background processes and
+	// interactive tmux sessions the current mode would not allow, and its image
+	// may even predate the policy flag. Replace it; /workspace survives.
+	if tc.workerID != "" && tc.workerModeKnown && tc.workerLandlock != b.LandlockMode() {
+		log.Printf("[runner] task %s: replacing worker %s created with landlock=%q for configured %q", taskID, tc.workerID, tc.workerLandlock, b.LandlockMode())
+		if err := b.removeContainer(ctx, tc.workerID); err != nil {
+			return nil, err
+		}
+		tc.workerID = ""
+		tc.workerLandlock = ""
+	}
 
 	if tc.scopeHash == sh && tc.proxyExtraHosts == extraHostsHash {
 		proxyOK := false
@@ -1421,15 +1741,27 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 				"Memory":         int64(256 << 20),
 				"NanoCpus":       int64(500_000_000),
 				"NetworkMode":    netName,
-				"Binds":          []string{b.hostAuditDir(ctx, taskID) + ":/audit:rw"},
 			},
 		}
-		b.applyTaskExtraHosts(proxySpec["HostConfig"].(map[string]any))
+		proxyHostCfg := proxySpec["HostConfig"].(map[string]any)
+		auditRoot, err := b.auditDataRoot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := b.mountData(ctx, proxyHostCfg, auditRoot, taskID, "/audit", false); err != nil {
+			return nil, err
+		}
+		b.applyTaskExtraHosts(proxyHostCfg)
+		// Omit the variable when unset so the serialized spec stays byte-identical
+		// to the pre-feature form for deployments without an upstream proxy.
+		if b.cfg.EgressUpstream != "" {
+			env := proxySpec["Env"].([]string)
+			proxySpec["Env"] = append(env, EnvEgressUpstream+"="+b.cfg.EgressUpstream)
+		}
 		// Omit "Dns" when unset so the serialized spec stays byte-identical
 		// to the pre-feature form for ARTEX_TASK_DNS-less deployments.
 		if len(b.cfg.TaskDNS) > 0 {
-			hostCfg := proxySpec["HostConfig"].(map[string]any)
-			hostCfg["Dns"] = b.cfg.TaskDNS
+			proxyHostCfg["Dns"] = b.cfg.TaskDNS
 			// On standard Docker (runc), HostConfig.Dns already configures the
 			// upstream servers behind Docker's embedded resolver (127.0.0.11),
 			// which must stay active so capture-net container names (artex:8788)
@@ -1439,7 +1771,9 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 				if err := b.writeTaskResolverFile(); err != nil {
 					return nil, fmt.Errorf("write task resolver file: %w", err)
 				}
-				hostCfg["Binds"] = append(hostCfg["Binds"].([]string), filepath.Join(b.resolveHostAuditRoot(ctx), resolverDirName, resolverFileName)+":/etc/resolv.conf:ro")
+				if err := b.mountData(ctx, proxyHostCfg, auditRoot, filepath.Join(resolverDirName, resolverFileName), "/etc/resolv.conf", true); err != nil {
+					return nil, err
+				}
 			}
 		}
 		pid, err := b.createContainer(ctx, proxyName, proxySpec)
@@ -1512,6 +1846,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 				LabelTask:      taskID,
 				LabelComponent: ComponentWorker,
 				LabelManagedBy: ManagedByRunner,
+				LabelLandlock:  b.LandlockMode(),
 			},
 			"HostConfig": map[string]any{
 				"ReadonlyRootfs": true,
@@ -1530,14 +1865,22 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 					WorkerPycachePrefix + "/tmp":       "rw,noexec,nosuid,size=64m," + owner + ",mode=0700",
 					WorkerPycachePrefix + "/home/exec": "rw,noexec,nosuid,size=64m," + owner + ",mode=0700",
 				},
-				"Binds": append(
-					[]string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"},
-					b.workerExtraBinds(ctx)...,
-				),
 				"NetworkMode": netName,
 			},
 		}
-		b.applyTaskExtraHosts(workerSpec["HostConfig"].(map[string]any))
+		workerHostCfg := workerSpec["HostConfig"].(map[string]any)
+		workspaceRoot, err := b.workspaceDataRoot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := b.mountData(ctx, workerHostCfg, workspaceRoot, taskID, "/workspace", false); err != nil {
+			return nil, err
+		}
+		if extra := b.workerExtraBinds(ctx); len(extra) > 0 {
+			binds, _ := workerHostCfg["Binds"].([]string)
+			workerHostCfg["Binds"] = append(binds, extra...)
+		}
+		b.applyTaskExtraHosts(workerHostCfg)
 		withCapture := b.cfg.CaptureUpstream != ""
 		if withCapture {
 			// The capture CA directory exists, empty while capture is off, so
@@ -1545,16 +1888,20 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 			if err := os.MkdirAll(b.localCaptureDir(taskID), 0o755); err != nil {
 				return nil, fmt.Errorf("create capture CA directory: %w", err)
 			}
-			hc := workerSpec["HostConfig"].(map[string]any)
-			hc["Binds"] = append(hc["Binds"].([]string), b.hostCaptureDir(ctx, taskID)+":"+WorkerCaptureDir+":ro")
+			auditRoot, err := b.auditDataRoot(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if err := b.mountData(ctx, workerHostCfg, auditRoot, filepath.Join(captureDirName, taskID), WorkerCaptureDir, true); err != nil {
+				return nil, err
+			}
 			workerSpec["Labels"].(map[string]string)[labelCaptureCA] = "1"
 		}
 		if b.cfg.WorkerKVM {
-			hc := workerSpec["HostConfig"].(map[string]any)
 			devices, groups := workerKVMSpec(b.cfg.WorkerKVMGID)
-			hc["Devices"] = devices
+			workerHostCfg["Devices"] = devices
 			if len(groups) > 0 {
-				hc["GroupAdd"] = groups
+				workerHostCfg["GroupAdd"] = groups
 			}
 		}
 		wid, err := b.createContainer(ctx, workerName, workerSpec)
@@ -1571,6 +1918,8 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.workerCapture = withCapture
 		tc.workerExtraHosts = extraHostsHash
 		tc.workerRecovered = false
+		tc.workerLandlock = b.LandlockMode()
+		tc.workerModeKnown = true
 	}
 
 	return tc, nil
@@ -1635,6 +1984,9 @@ func (b *DockerBackend) ensureWorkerStarted(ctx context.Context, tc *taskContain
 	return nil
 }
 
+// slowPrepare is the container preparation time from which the runner logs it.
+const slowPrepare = 10 * time.Second
+
 // Exec runs req.Argv directly inside the task's worker container via /usr/local/bin/artex-exec-wrap
 // (zero shell interpolation, isolated process group, SIGTERM -> 5s -> SIGKILL on timeout).
 func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
@@ -1649,23 +2001,30 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	if capture {
 		state.token = req.Capture.Token
 	}
+	prepareStart := time.Now()
 	tc, err := b.ensureTaskCapture(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, state)
-	if err != nil {
-		return ExecResponse{}, err
+	if elapsed := time.Since(prepareStart).Round(100 * time.Millisecond); err != nil {
+		// Name the phase: on a slow engine this is container start, not the command.
+		return ExecResponse{}, fmt.Errorf("prepare task containers (after %s, worker image %s): %w", elapsed, b.cfg.WorkerImage, err)
+	} else if elapsed > slowPrepare {
+		log.Printf("[runner] task %s: preparing the task containers took %s", taskID, elapsed)
 	}
 	tc.cleanupMu.Lock()
 	workerID := tc.workerID
+	workerCapture := tc.workerCapture
 	proxyHosts := []string{ProxyName(taskID)}
 	if tc.proxyAddr != "" {
 		proxyHosts = append(proxyHosts, tc.proxyAddr)
 	}
 	tc.cleanupMu.Unlock()
-	req.Env = captureExecEnv(req.Env, capture, chained, tc.workerCapture)
+	req.Env = captureExecEnv(req.Env, capture, chained, workerCapture)
 	if workerID == "" {
 		return ExecResponse{}, fmt.Errorf("%w: task %s worker was removed", ErrNotFound, taskID)
 	}
 
-	resp, err := b.execContainer(ctx, workerID, req, func(ctx context.Context) error { return b.removeExecWorker(ctx, tc, workerID) })
+	// The worker always asks for a policy; MCP containers below pass "" instead,
+	// which keeps the argv an administrator's older MCP image was built for.
+	resp, err := b.execContainer(ctx, workerID, req, func(ctx context.Context) error { return b.removeExecWorker(ctx, tc, workerID) }, b.cfg.Landlock)
 	resp.ProxyHosts = proxyHosts
 	return resp, err
 }
@@ -1691,18 +2050,99 @@ func (b *DockerBackend) containerAddr(ctx context.Context, id, netName string) s
 	return info.NetworkSettings.Networks[netName].IPAddress
 }
 
-func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req ExecRequest, cleanup func(context.Context) error) (ExecResponse, error) {
+// ensureExecWorkdir creates req.Workdir inside the worker before the real exec
+// runs. Per-intent directories under /workspace are created lazily: nothing
+// else in the exec path makes them, so Docker would fail the exec create with
+// an OCI chdir error when the directory is missing. A failed mkdir fails the
+// exec closed instead of letting the real command run in the wrong directory.
+//
+// The workdir is cleaned with POSIX path rules before the prefix check, so a
+// traversal path such as /workspace/../tmp/foo cannot slip past a raw prefix
+// match and get created outside /workspace. Anything that cleans to a path
+// outside /workspace is rejected outright: ValidateExecRequest already
+// refuses such workdirs at the runner door, so no legitimate caller passes
+// one, and rejecting here keeps this helper fail-closed on its own. An empty
+// workdir and /workspace itself need no mkdir and are skipped.
+func (b *DockerBackend) ensureExecWorkdir(ctx context.Context, workerID, workdir string) error {
+	if workdir == "" {
+		return nil
+	}
+	clean := path.Clean(workdir)
+	if clean == "/workspace" {
+		return nil
+	}
+	if !strings.HasPrefix(clean, "/workspace/") {
+		return fmt.Errorf("workdir %q is outside /workspace", workdir)
+	}
+	workdir = clean
+	mctx, cancel := context.WithTimeout(ctx, 60*time.Second) // generous: a slow engine is not a failed exec
+	defer cancel()
+	createResp, err := b.dockerDo(mctx, http.MethodPost, "/containers/"+url.PathEscape(workerID)+"/exec", map[string]any{
+		"AttachStdout": true,
+		"AttachStderr": true,
+		"Tty":          false,
+		"User":         fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
+		"WorkingDir":   "/workspace",
+		"Cmd":          []string{"mkdir", "-p", "--", workdir},
+	})
+	if err != nil {
+		return fmt.Errorf("create workdir exec for %s: %w", workdir, err)
+	}
+	defer createResp.Body.Close()
+	if createResp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(createResp.Body, 4096))
+		return fmt.Errorf("create workdir exec for %s: HTTP %d: %s", workdir, createResp.StatusCode, string(raw))
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		return fmt.Errorf("create workdir exec for %s: %w", workdir, err)
+	}
+	startResp, err := b.dockerExecStart(mctx, created.ID)
+	if err != nil {
+		return fmt.Errorf("start workdir exec for %s: %w", workdir, err)
+	}
+	_, _ = io.Copy(io.Discard, startResp.Body)
+	startResp.Body.Close()
+	if startResp.StatusCode >= 300 {
+		return fmt.Errorf("start workdir exec for %s: HTTP %d", workdir, startResp.StatusCode)
+	}
+	inspectResp, err := b.dockerDo(mctx, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
+	if err != nil {
+		return fmt.Errorf("inspect workdir exec for %s: %w", workdir, err)
+	}
+	defer inspectResp.Body.Close()
+	if inspectResp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(inspectResp.Body, 4096))
+		return fmt.Errorf("inspect workdir exec for %s: HTTP %d: %s", workdir, inspectResp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var ins struct {
+		ExitCode *int `json:"ExitCode"`
+	}
+	if err := json.NewDecoder(inspectResp.Body).Decode(&ins); err != nil {
+		return fmt.Errorf("inspect workdir exec for %s: %w", workdir, err)
+	}
+	if ins.ExitCode == nil || *ins.ExitCode != 0 {
+		code := -1
+		if ins.ExitCode != nil {
+			code = *ins.ExitCode
+		}
+		return fmt.Errorf("mkdir -p -- %s exited %d", workdir, code)
+	}
+	return nil
+}
+
+// execContainer runs one command in a container. landlockMode is the filesystem
+// policy mode for this call; the empty string omits the flag entirely, which is
+// what an MCP container gets: those images are administrator-supplied, may
+// contain a wrapper that predates the flag, and are outside the worker policy.
+func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req ExecRequest, cleanup func(context.Context) error, landlockMode string) (ExecResponse, error) {
 	start := time.Now()
-	// Wrap argv with artex-exec-wrap so every exec gets its own process group,
-	// enforces timeout_ms (SIGTERM group -> 5s -> SIGKILL -> exit 124) without
-	// relying on any agent-writable state.
-	wrappedArgv := make([]string, 0, len(req.Argv)+4)
-	wrappedArgv = append(wrappedArgv,
-		"/usr/local/bin/artex-exec-wrap",
-		strconv.Itoa(req.TimeoutMS),
-		"--",
-	)
-	wrappedArgv = append(wrappedArgv, req.Argv...)
+	if err := b.ensureExecWorkdir(ctx, workerID, req.Workdir); err != nil {
+		return ExecResponse{}, err
+	}
+	wrappedArgv := wrappedExecArgv(req, landlockMode)
 
 	envList := make([]string, 0, len(req.Env))
 	for k, v := range req.Env {
@@ -1722,16 +2162,18 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 	if err != nil {
 		return ExecResponse{}, err
 	}
-	defer createResp.Body.Close()
 	if createResp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(createResp.Body, 4096))
+		drainClose(createResp)
 		return ExecResponse{}, fmt.Errorf("create exec: HTTP %d: %s", createResp.StatusCode, string(raw))
 	}
 	var created struct {
 		ID string `json:"Id"`
 	}
-	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
-		return ExecResponse{}, err
+	decodeErr := json.NewDecoder(createResp.Body).Decode(&created)
+	drainClose(createResp)
+	if decodeErr != nil {
+		return ExecResponse{}, decodeErr
 	}
 
 	// Give the HTTP start stream a small buffer over timeout_ms (5s SIGKILL grace + 5s slack).
@@ -1752,19 +2194,17 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 	}
 
 	execStart := time.Now()
-	startResp, err := b.dockerDo(execCtx, http.MethodPost, "/exec/"+url.PathEscape(created.ID)+"/start", map[string]any{
-		"Detach": false,
-		"Tty":    false,
-	})
+	startResp, err := b.dockerExecStart(execCtx, created.ID)
 	if err != nil {
 		return interrupted(err, ExecResponse{})
 	}
-	defer startResp.Body.Close()
-	if startResp.StatusCode >= 300 {
+	if startResp.StatusCode != http.StatusOK && startResp.StatusCode != http.StatusSwitchingProtocols {
+		_ = startResp.Body.Close()
 		return ExecResponse{}, errors.Join(fmt.Errorf("start exec: HTTP %d", startResp.StatusCode), cleanup(ctx))
 	}
 
 	stdout, stderr, truncated, streamErr := demuxDockerStream(startResp.Body, MaxOutputBytes)
+	_ = startResp.Body.Close()
 	if err := errors.Join(streamErr, execCtx.Err()); err != nil {
 		return interrupted(err, ExecResponse{Stdout: stdout, Stderr: stderr, Truncated: truncated})
 	}
@@ -1775,12 +2215,12 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 	if err != nil {
 		return ExecResponse{}, errors.Join(err, cleanup(ctx))
 	}
-	defer inspectResp.Body.Close()
 	var ins struct {
 		ExitCode *int  `json:"ExitCode"`
 		Running  *bool `json:"Running"`
 	}
-	decodeErr := json.NewDecoder(inspectResp.Body).Decode(&ins)
+	decodeErr = json.NewDecoder(inspectResp.Body).Decode(&ins)
+	drainClose(inspectResp)
 	completed := ins.ExitCode != nil && ins.Running != nil && !*ins.Running
 	if decodeErr != nil || inspectResp.StatusCode != http.StatusOK || !completed {
 		return ExecResponse{}, errors.Join(fmt.Errorf("cannot prove exec completed (HTTP %d): %v", inspectResp.StatusCode, decodeErr), cleanup(ctx))
@@ -1802,14 +2242,49 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 			return ExecResponse{}, err
 		}
 	}
-	return ExecResponse{
+	return ApplyLandlockHint(ExecResponse{
 		ExitCode:   exitCode,
 		Stdout:     stdout,
 		Stderr:     stderr,
 		Truncated:  truncated,
 		TimedOut:   timedOut,
 		DurationMS: time.Since(start).Milliseconds(),
-	}, nil
+	}, landlockMode), nil
+}
+
+// wrappedExecArgv is the argv artex-runner hands to the exec API: the wrapper
+// (process group, timeout kill, no shell interpolation) and the command. An
+// empty landlockMode omits the policy flag, which is what an administrator's
+// MCP image, built against an older wrapper, keeps working with.
+func wrappedExecArgv(req ExecRequest, landlockMode string) []string {
+	argv := make([]string, 0, len(req.Argv)+5+len(req.PathGrants))
+	argv = append(argv, "/usr/local/bin/artex-exec-wrap")
+	if landlockMode != "" {
+		argv = append(argv, landlockExecFlag(landlockMode))
+		argv = append(argv, pathGrantArgs(req.PathGrants)...)
+	}
+	argv = append(argv, strconv.Itoa(req.TimeoutMS), "--")
+	return append(argv, req.Argv...)
+}
+
+// pathGrantArgs renders validated grants as wrapper flags. An invalid grant is
+// dropped rather than forwarded: ValidateExecRequest already rejected it, and
+// the wrapper validates again.
+func pathGrantArgs(grants []PathGrant) []string {
+	out := make([]string, 0, len(grants))
+	for _, g := range grants {
+		rule, err := g.LandlockRule()
+		if err != nil {
+			continue
+		}
+		switch g.Access {
+		case PathGrantRead:
+			out = append(out, "--allow-read="+rule.Path)
+		case PathGrantWrite:
+			out = append(out, "--allow-write="+rule.Path)
+		}
+	}
+	return out
 }
 
 // removeExecWorker removes the exact container that ran this exec. A timeout
@@ -1906,54 +2381,58 @@ func (b *DockerBackend) killWorkerByProcScan(ctx context.Context, workerID strin
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		drainClose(resp)
 		return fmt.Errorf("%w: worker %s gone", ErrNotFound, workerID)
 	}
 	if resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		drainClose(resp)
 		return fmt.Errorf("kill exec create: HTTP %d: %s", resp.StatusCode, string(raw))
 	}
 	var created struct {
 		ID string `json:"Id"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
-		return err
+	decodeErr := json.NewDecoder(resp.Body).Decode(&created)
+	drainClose(resp)
+	if decodeErr != nil {
+		return decodeErr
 	}
 	if created.ID == "" {
 		return fmt.Errorf("kill exec create returned an empty ID")
 	}
 	kctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	sresp, err := b.dockerDo(kctx, http.MethodPost, "/exec/"+url.PathEscape(created.ID)+"/start", map[string]any{
-		"Detach": false,
-		"Tty":    false,
-	})
+	sresp, err := b.dockerExecStart(kctx, created.ID)
 	if err != nil {
 		return err
 	}
-	defer sresp.Body.Close()
-	if sresp.StatusCode != http.StatusOK {
+	if sresp.StatusCode != http.StatusOK && sresp.StatusCode != http.StatusSwitchingProtocols {
+		_ = sresp.Body.Close()
 		return fmt.Errorf("start kill exec: HTTP %d", sresp.StatusCode)
 	}
-	if _, err := io.Copy(io.Discard, sresp.Body); err != nil {
-		return fmt.Errorf("read kill exec output: %w", err)
+	_, copyErr := io.Copy(io.Discard, sresp.Body)
+	_ = sresp.Body.Close()
+	if copyErr != nil {
+		return fmt.Errorf("read kill exec output: %w", copyErr)
 	}
 
 	insResp, err := b.dockerDo(kctx, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
 	if err != nil {
 		return err
 	}
-	defer insResp.Body.Close()
 	if insResp.StatusCode != http.StatusOK {
+		drainClose(insResp)
 		return fmt.Errorf("inspect kill exec: HTTP %d", insResp.StatusCode)
 	}
 	var ins struct {
 		Running  *bool
 		ExitCode *int `json:"ExitCode"`
 	}
-	if err := json.NewDecoder(insResp.Body).Decode(&ins); err != nil {
-		return err
+	decodeErr = json.NewDecoder(insResp.Body).Decode(&ins)
+	drainClose(insResp)
+	if decodeErr != nil {
+		return decodeErr
 	}
 	if ins.Running == nil || *ins.Running || ins.ExitCode == nil {
 		return fmt.Errorf("cannot prove kill-uid completed")

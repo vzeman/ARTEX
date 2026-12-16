@@ -1,11 +1,14 @@
 package agent
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"strings"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // Data envelope (#124, F3). Text derived from agent or target content (worker
@@ -85,6 +88,44 @@ var overviewDerivedFields = []string{"recent_facts", "finding_list", "cold_diges
 // into one frame (#124, F3).
 var intentSummaryKeys = []string{"open_intents", "running_intents", "recent_done_intents", "paused_intents"}
 
+// splitMutationLeaseSummaries separates holder-written intent summaries from
+// the structured lease fields. It accepts []intercept.LeaseStatus or decoded
+// map entries. plain keeps the structured lease fields; framed keeps only the
+// lease identifier and the holder summary for the data envelope.
+func splitMutationLeaseSummaries(v any) (plain, framed []map[string]any, ok bool) {
+	entries, isMaps := v.([]map[string]any)
+	if !isMaps {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, nil, false
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&entries); err != nil {
+			return nil, nil, false
+		}
+	}
+	plain = make([]map[string]any, 0, len(entries))
+	for _, m := range entries {
+		copied := make(map[string]any, len(m))
+		maps.Copy(copied, m)
+		if sm, hasSummary := copied["holder_intent_summary"]; hasSummary {
+			entry := map[string]any{"holder_intent_summary": sm}
+			for _, extra := range []string{"host", "holder_intent_id"} {
+				if fv, ok := copied[extra]; ok {
+					entry[extra] = fv
+				}
+			}
+			if s, isString := sm.(string); !isString || strings.TrimSpace(s) != "" {
+				framed = append(framed, entry)
+			}
+			delete(copied, "holder_intent_summary")
+		}
+		plain = append(plain, copied)
+	}
+	return plain, framed, true
+}
+
 // renderWorkerIntentAssets formats intent-anchored target assets for the worker's
 // launch user message, framed inside env's data envelope (#124). Target-controlled
 // fields such as PageTitle or Description never enter the worker system prompt.
@@ -108,9 +149,6 @@ const operatorHintOrigin = "human"
 // are advisory signals the panel wrote from typed values; like every hint not
 // written by the operator they are shown inside the agent frame.
 const WorldModelHintOrigin = "jepa"
-
-// agentCredentialSource marks credentials written by an agent via save_task_credential.
-const agentCredentialSource = "agent"
 
 // renderOverviewSections splits a graph_overview snapshot by origin for a user
 // message: the operator block (task, goal nodes, the operator's own hints)
@@ -145,7 +183,7 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 			cs, _ := v.([]map[string]any)
 			own := make([]map[string]any, 0, len(cs))
 			for _, c := range cs {
-				if c["source"] == agentCredentialSource {
+				if src, _ := c["source"].(string); db.AgentWrittenCredentialSource(src) {
 					agentCreds = append(agentCreds, c)
 				} else {
 					own = append(own, c)
@@ -192,6 +230,17 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 		rest[k] = plain
 		if len(framed) > 0 {
 			summaries[k] = framed
+		}
+	}
+	if raw, ok := rest["mutation_leases"]; ok {
+		if plain, framed, parsed := splitMutationLeaseSummaries(raw); parsed {
+			rest["mutation_leases"] = plain
+			if len(framed) > 0 {
+				summaries["mutation_leases"] = framed
+			}
+		} else {
+			derived["mutation_leases"] = raw
+			delete(rest, "mutation_leases")
 		}
 	}
 	var b strings.Builder

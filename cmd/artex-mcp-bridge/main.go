@@ -13,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -99,6 +101,9 @@ func serve(name, encoded string) error {
 		return err
 	}
 	ctx := context.Background()
+	if err := trustCaptureCA(ctx, sandbox.MCPCaptureCAPath, os.Getenv("HOME")); err != nil {
+		return err
+	}
 	initCtx, initCancel := context.WithTimeout(ctx, 90*time.Second)
 	client, err := mcp.NewStdioClient(initCtx, name, profile.Command, profile.Env, profile.Args...)
 	initCancel()
@@ -130,6 +135,38 @@ func serve(name, encoded string) error {
 	}
 	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: bridgeHandler(name, descriptors, lookup, func(ctx context.Context) error { _, err := client.Tools(ctx); return err })}
 	return srv.Serve(ln)
+}
+
+// trustCaptureCA adds the recording proxy's CA to the NSS database in home.
+// Chromium on Linux trusts user CAs from there and reads neither SSL_CERT_FILE
+// nor NODE_EXTRA_CA_CERTS. It does nothing without a CA (capture is off) and
+// without certutil (an image that has no browser).
+func trustCaptureCA(ctx context.Context, ca, home string) error {
+	if _, err := os.Stat(ca); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	certutil, err := exec.LookPath("certutil")
+	if err != nil || home == "" {
+		return nil
+	}
+	dir := filepath.Join(home, ".pki", "nssdb")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	store := "sql:" + dir
+	if _, err := os.Stat(filepath.Join(dir, "cert9.db")); err != nil {
+		if err := exec.CommandContext(ctx, certutil, "-N", "-d", store, "--empty-password").Run(); err != nil {
+			return fmt.Errorf("create NSS database: %w", err)
+		}
+	}
+	if err := exec.CommandContext(ctx, certutil, "-A", "-d", store, "-t", "C,,", "-n", "artex-capture", "-i", ca).Run(); err != nil {
+		return fmt.Errorf("trust capture CA: %w", err)
+	}
+	return nil
 }
 
 func bridgeHandler(name string, descriptors []sandbox.MCPTool, lookup map[string]actool.CoreTool, probe func(context.Context) error) http.Handler {

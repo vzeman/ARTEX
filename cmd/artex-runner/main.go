@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/Autumn-27/artex/landlock"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -140,20 +141,52 @@ func envInt(k string) int {
 	return n
 }
 
+// logLandlockState reports the configured mode and runner ABI at startup.
+// Workers may use a different kernel or runtime. Only the worker's wrapper
+// can confirm whether the complete policy was applied.
+func logLandlockState(mode string) {
+	abi := landlock.ABI()
+	log.Printf("[runner] %s=%s configured for worker commands; this runner host reports Landlock ABI %d", sandbox.EnvLandlockMode, mode, abi)
+	if abi >= 1 || mode == sandbox.LandlockOff {
+		return
+	}
+	if mode == sandbox.LandlockRequired {
+		log.Printf("[runner] required mode refuses to run a command it cannot confine (exit 126); whether that happens depends on each worker's own kernel or runtime")
+		return
+	}
+	log.Printf("[runner] with ABI 0 on this host, a worker that cannot enforce the policy runs the command unconfined and warns on stderr; set %s=required to fail closed instead", sandbox.EnvLandlockMode)
+}
+
 // buildBackend selects the container backend from ARTEX_RUNNER_BACKEND
 // ("docker", the default, or "kubernetes").
 func buildBackend() (sandbox.Backend, error) {
+	landlockMode, err := sandbox.ParseLandlockMode(os.Getenv(sandbox.EnvLandlockMode))
+	if err != nil {
+		return nil, err
+	}
+	logLandlockState(landlockMode)
 	wsRoot := envOr(sandbox.EnvWorkspaceRoot, sandbox.DefaultWorkspaceRoot)
 	auditRoot := envOr(sandbox.EnvAuditRoot, sandbox.DefaultAuditRoot)
 	keysRoot := envOr(sandbox.EnvKeysRoot, sandbox.DefaultKeysRoot)
 	workerImage := envOr(sandbox.EnvWorkerImage, sandbox.DefaultWorkerImage)
 	proxyImage := envOr(sandbox.EnvProxyImage, sandbox.DefaultProxyImage)
 
+	// A bad upstream stops the runner: tasks must never fall back to a direct
+	// egress the operator meant to route through a tunnel.
+	upstream := strings.TrimSpace(os.Getenv(sandbox.EnvEgressUpstream))
+	if upstream != "" {
+		if _, err := sandbox.ParseUpstreamProxy(upstream); err != nil {
+			return nil, fmt.Errorf("%s: %w", sandbox.EnvEgressUpstream, err)
+		}
+	}
 	switch kind := strings.ToLower(envOr(sandbox.EnvRunnerBackend, sandbox.BackendDocker)); kind {
 	case sandbox.BackendDocker:
 		profiles, err := sandbox.LoadMCPProfiles(os.Getenv("ARTEX_MCP_PROFILES_FILE"))
 		if err != nil {
 			return nil, fmt.Errorf("load MCP profiles: %w", err)
+		}
+		if upstream != "" {
+			log.Printf("[runner] egress upstream proxy %s", sandbox.RedactProxyURL(upstream))
 		}
 		sock := envOr("DOCKER_SOCK", "/var/run/docker.sock")
 		if dh := strings.TrimSpace(os.Getenv("DOCKER_HOST")); strings.HasPrefix(dh, "unix://") {
@@ -174,6 +207,7 @@ func buildBackend() (sandbox.Backend, error) {
 		captureUpstream := strings.TrimSpace(os.Getenv(sandbox.EnvCaptureUpstream))
 		log.Printf("[runner] backend=docker socket=%s adb_endpoints=%d adb_serial=%t", sock, len(adbEndpoints), adbSerial != "")
 		return sandbox.NewDockerBackend(sandbox.DockerConfig{
+			Landlock:          landlockMode,
 			SocketPath:        sock,
 			MCPProfiles:       profiles,
 			WorkerImage:       workerImage,
@@ -195,14 +229,19 @@ func buildBackend() (sandbox.Backend, error) {
 			WorkerMemoryMiB:   parseWorkerMemoryMiB(os.Getenv(sandbox.EnvWorkerMemoryMiB)),
 			ADBAllowEndpoints: adbEndpoints,
 			ADBSerial:         adbSerial,
+			EgressUpstream:    upstream,
 		}), nil
 	case sandbox.BackendKubernetes:
+		if upstream != "" {
+			return nil, fmt.Errorf("%s is not supported by the kubernetes backend (the proxy pod's NetworkPolicy would block it); unset it or use the docker backend", sandbox.EnvEgressUpstream)
+		}
 		cfg, err := sandbox.KubeConfigFromEnv()
 		if err != nil {
 			return nil, err
 		}
 		cfg.WorkerImage, cfg.ProxyImage = workerImage, proxyImage
 		cfg.WorkspaceRoot, cfg.AuditRoot = wsRoot, auditRoot
+		cfg.Landlock = landlockMode
 		b, err := sandbox.NewKubernetesBackend(cfg)
 		if err != nil {
 			return nil, err

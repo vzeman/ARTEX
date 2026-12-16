@@ -471,7 +471,7 @@ built-in skills are used.
 
 `docker-compose.ghcr.yml` runs the same ARTEX + PostgreSQL stack from the released image, with no
 checkout build. It pins `0.7.1` unless `ARTEX_IMAGE_TAG` overrides it. Download the file and
-`.env.example` once:
+`.env.example` for the initial installation:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/BaaRai/ARTEX/main/docker-compose.ghcr.yml
@@ -484,7 +484,14 @@ docker compose -f docker-compose.ghcr.yml up -d
 # → http://localhost:8787  (docker compose -f docker-compose.ghcr.yml logs artex | grep "Setup token")
 ```
 
-Update the stack without a git checkout:
+Before an image upgrade, merge changes from the target release's
+`docker-compose.ghcr.yml` into your local copy. Preserve your `.env` and local
+overrides. For Landlock, the `artex-runner` environment needs
+`ARTEX_LANDLOCK: ${ARTEX_LANDLOCK:-enforce}`. Pulling images alone leaves
+older Compose files unchanged. The runner's startup log shows the configured
+mode. [Interactive sessions](docs/LANDLOCK.md#interactive-sessions) may omit
+the worker's warning when confinement fails. Set `ARTEX_LANDLOCK=required`
+if workers must refuse to run without Landlock.
 
 ```bash
 docker compose -f docker-compose.ghcr.yml --profile build-only pull
@@ -554,6 +561,12 @@ already passes the self-test and keeps `./data`, `./keys` and `./skills` on the 
 Engine inside WSL2 with the repository under `/mnt/c` hits the same `0777` bind-mount limitation as
 Docker Desktop — either use this overlay or move the repository onto WSL2's native Linux ext4
 filesystem.)
+
+The overlay also mounts the `data` volume into `artex-runner`. The panel and each task container must share one tree. Without this mount, each worker gets an empty `/workspace`, and sandboxed commands fail. The runner needs Docker Engine 26 or later (Engine API 1.45). Docker Desktop 4.29 and later include it. Use Docker Compose 2.24.4 or later, because the overlay uses the `!override` tag. On an older engine, the runner refuses the task with a clear error.
+
+To upgrade, pull the new code and recreate the stack with the same `-f` pair. For example, run `docker compose -f docker-compose.yml -f docker-compose.desktop.yml up -d --build`. The `docker-compose.ghcr.yml` pair works without `--build`. At start, the runner finds workers and MCP containers that mount the old host directory. The next command of a task replaces its worker. The `data` volume is kept.
+
+Delete the `ARTEX_HOST_WORKSPACE_ROOT` and `ARTEX_HOST_AUDIT_ROOT` lines that point into `/var/lib/docker/volumes/` from `.env`. An absolute value in these variables overrides the lookup, so a stale value keeps the old behaviour. Egress audit files written before the upgrade stay in `./data/egress-audit`. New audit files go to the `data` volume.
 
 For remote MCP you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in system settings.
 Legacy SSE servers usually establish the event stream with `GET /sse` and receive JSON-RPC over

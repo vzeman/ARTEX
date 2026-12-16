@@ -73,6 +73,9 @@ type Config struct {
 	// losing live progress / live token counts during the run. Mapped to
 	// agentcore.Options.NonStreaming = !Stream.
 	Stream bool
+	// RequestTimeout overrides both LLM stall timers. Zero inherits the
+	// separate server defaults. A negative value disables both timers.
+	RequestTimeout time.Duration
 	// MaxTokens is the per-reply output cap (tokens). 0 = don't send the field and let
 	// the server default decide (historical behavior). Unlike ContextWindowK, which is
 	// the model's total capacity used only locally to size compaction thresholds and
@@ -236,6 +239,17 @@ func compactionConfig(windowTokens int) *compaction.Config {
 	return &compaction.Config{ContextWindow: windowTokens}
 }
 
+// defaultOpenAIModel is the model used by the openai (Chat Completions)
+// format when none is set. OpenAI's /v1/models dates gpt-4o for shutdown on
+// 2027-01-14 and lists gpt-6-luna as its replacement (deprecations page).
+// gpt-6-luna defaults to reasoning_effort=medium on OpenAI, which
+// /v1/chat/completions rejects with function tools, so align the default
+// effort to "none" when the default model is selected.
+const (
+	defaultOpenAIModel           = "gpt-6-luna"
+	defaultOpenAIReasoningEffort = "none"
+)
+
 // defaultOpenAIResponsesModel is the model used by the openai-responses format
 // when none is set. OpenAI shuts gpt-5 down on 2026-12-11 and lists
 // gpt-6.2-sol as its replacement (platform deprecations page).
@@ -279,7 +293,8 @@ func FromEnv() (Config, bool) {
 		c.Format = llm.FormatOpenAI
 		c.APIKey = oaiKey
 		if c.Model == "" {
-			c.Model = "gpt-4o"
+			c.Model = defaultOpenAIModel
+			c.ReasoningEffort = defaultOpenAIReasoningEffort
 		}
 	case "openai-responses":
 		c.Format = llm.FormatOpenAIResponses
@@ -336,7 +351,8 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		// provider appends "/chat/completions"; tolerate a full endpoint URL.
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/chat/completions"), "/")
 		if c.Model == "" {
-			c.Model = "gpt-4o"
+			c.Model = defaultOpenAIModel
+			c.ReasoningEffort = defaultOpenAIReasoningEffort
 		}
 	case "openai-responses":
 		c.Format = llm.FormatOpenAIResponses
@@ -422,14 +438,9 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if c.Options != (llmpolicy.Options{}) {
 		sessionHeader = "" // Affinity owns the header only after explicit opt-in.
 	}
-	client, err := quotaAwareHTTPClient(c.Proxy, sessionHeader, c.UserAgent)
+	client, err := c.quotaAwareHTTPClient(sessionHeader)
 	if err != nil {
 		return nil, err
-	}
-	if c.HTTPTransport != nil {
-		qt := client.Transport.(quotaAwareTransport)
-		qt.base = newLLMTimeoutTransport(c.HTTPTransport, LLMResponseHeaderTimeout(), LLMStreamIdleTimeout())
-		client.Transport = qt
 	}
 	if c.RedirectPolicy != nil {
 		client.CheckRedirect = c.RedirectPolicy.CheckRedirect
@@ -467,6 +478,11 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		qt.base = &bedrockGatewayTransport{base: qt.base, baseURL: baseURL, token: apiKey, model: c.Model, headers: headers}
 		client.Transport = qt
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	if wireFormat == llm.FormatOpenAI {
+		// Keep the compatibility layer outside quotaAwareTransport so the LLM
+		// recorder still captures the provider's raw response body.
+		client.Transport = openAIContentCompatTransport{base: client.Transport}
 	}
 	extraBody, err := ParseExtraBody(c.ExtraBody)
 	if err != nil {
@@ -715,10 +731,20 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
-func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
+// ResponseTimeouts returns the header and idle limits for this profile.
+// The server also uses the header limit on its own guarded transport.
+func (c Config) ResponseTimeouts() (header, idle time.Duration) {
+	if c.RequestTimeout == 0 {
+		return LLMResponseHeaderTimeout(), LLMStreamIdleTimeout()
+	}
+	timeout := max(c.RequestTimeout, 0)
+	return timeout, timeout
+}
+
+func (c Config) quotaAwareHTTPClient(sessionHeaderKey string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	ApplyLLMTransportTimeouts(transport)
-	proxy = strings.TrimSpace(proxy)
+	proxy := strings.TrimSpace(c.Proxy)
 	if proxy == "" {
 		transport.Proxy = nil // empty = direct; no fallback to the HTTP_PROXY/HTTPS_PROXY env vars
 	} else {
@@ -741,8 +767,17 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	base := newLLMTimeoutTransport(transport, LLMResponseHeaderTimeout(), LLMStreamIdleTimeout())
-	return &http.Client{Transport: quotaAwareTransport{base: base, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent)}}, nil
+	header, idle := c.ResponseTimeouts()
+	base := c.HTTPTransport
+	if base == nil {
+		transport.ResponseHeaderTimeout = header
+		base = transport
+	}
+	return &http.Client{Transport: quotaAwareTransport{
+		base:             newLLMTimeoutTransport(base, header, idle),
+		sessionHeaderKey: strings.TrimSpace(sessionHeaderKey),
+		userAgent:        strings.TrimSpace(c.UserAgent),
+	}}, nil
 }
 
 // MaxUserAgentLen bounds a custom User-Agent value. Generous for real UA strings

@@ -1,10 +1,12 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,7 +32,7 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
 	}
-	s.seed(t, seedText)
+	s.seed(t, s.seedTargetText(t, seedText))
 	s.fingerprintTaskAsync(t, seedText)
 	if seedFirstIntent {
 		s.seedFirstIntent(t)
@@ -46,21 +48,36 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
-	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
-		Summary: "round 0 goal decomposition"})
-	goals, err := s.createGoals(ctx, t, func(r db.Activity) {
-		s.engine.emitActivity(t, r)
-	})
+	pendingSeedGoals := s.takePendingSeedGoals(t)
+	seeded := len(pendingSeedGoals) > 0
+	roundSummary := "round 0 goal decomposition"
+	if seeded {
+		roundSummary = "round 0 template goal seeding"
+	}
+	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round", Summary: roundSummary})
+	var goals []goalSpec
+	var err error
+	if seeded {
+		goals, err = s.seedTemplateGoals(t, pendingSeedGoals)
+	} else {
+		goals, err = s.createGoals(ctx, t, func(r db.Activity) {
+			s.engine.emitActivity(t, r)
+		})
+	}
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
 	if err != nil {
-		log.Printf("[goals] task %s goal decomposition failed: %v", t.ID, err)
+		failure := "Goal decomposition failed: " + err.Error()
+		if seeded {
+			failure = "Template goal seeding failed: " + err.Error()
+		}
+		log.Printf("[goals] task %s: %s", t.ID, failure)
 		s.engine.emitActivity(t, db.Activity{
 			Worker:  "planner",
 			Kind:    "result",
 			IsError: true,
-			Summary: "Goal decomposition failed: " + err.Error(),
+			Summary: failure,
 			Detail:  err.Error(),
 		})
 		if won, ferr := s.m.SetTaskStatusGuarded(t.ID, "failed", ""); ferr != nil {
@@ -81,6 +98,49 @@ func (s *Server) startTaskEngine(t *Task) {
 		return
 	}
 	s.engine.Run(s.ctx, t)
+}
+
+// takePendingSeedGoals atomically takes the in-memory template goal list so a
+// concurrent retarget or restart cannot leave stale goals for seeding.
+func (s *Server) takePendingSeedGoals(t *Task) []db.TemplateGoal {
+	if t == nil || s.m == nil {
+		return nil
+	}
+	s.m.mu.Lock()
+	defer s.m.mu.Unlock()
+	goals := append([]db.TemplateGoal(nil), t.SeedGoals...)
+	t.SeedGoals = nil
+	return goals
+}
+
+// seedTemplateGoals materializes the ordered goal list copied from a Task
+// Template. It uses the same goal-node write path as set_goals, but records the
+// template as the origin and never calls the LLM decomposer.
+func (s *Server) seedTemplateGoals(t *Task, goals []db.TemplateGoal) ([]goalSpec, error) {
+	if t == nil || t.Store == nil {
+		return nil, fmt.Errorf("task store is not initialized")
+	}
+	out := make([]goalSpec, 0, len(goals))
+	for i, g := range goals {
+		text := strings.TrimSpace(g.Text)
+		if text == "" {
+			return nil, fmt.Errorf("goals[%d].text is required", i)
+		}
+		vulnclass := strings.TrimSpace(g.VulnClass)
+		payload := map[string]any{"text": text}
+		if vulnclass != "" {
+			payload["vulnclass"] = vulnclass
+		}
+		id, err := t.Store.AddGoal(payload, "template")
+		if err != nil {
+			return nil, fmt.Errorf("goals[%d]: %w", i, err)
+		}
+		if origin, _ := t.Store.OriginFactID(); origin > 0 && id > 0 {
+			_ = t.Store.Link(origin, db.RelSpawns, id)
+		}
+		out = append(out, goalSpec{Text: text, VulnClass: vulnclass})
+	}
+	return out, nil
 }
 
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {
@@ -472,4 +532,64 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		return nil, fmt.Errorf("goal decomposition produced no valid goals")
 	}
 	return specs, nil
+}
+
+// seedTargetText returns the text the root target is seeded from. The task's
+// enabled allow rules that name one target exactly are the operator's explicit
+// scope. When the free text names another host first (a resolver, an OSINT
+// service, a tool's home page), the first such rule wins over it. Text that
+// already names an allowed host is kept, with its scheme and port.
+func (s *Server) seedTargetText(t *Task, text string) string {
+	if t == nil || s.m == nil {
+		return text
+	}
+	as := s.m.Assets()
+	taskID, err := parseTaskID(t.ID)
+	if as == nil || err != nil {
+		return text
+	}
+	rules, err := as.ListTaskInterceptRules(taskID)
+	if err != nil {
+		return text
+	}
+	if target := seedTargetFromRules(rules, text); target != "" {
+		return target
+	}
+	return text
+}
+
+// seedTargetFromRules picks the first enabled allow rule (by id) that names one
+// target exactly and renders it as seedable text. It returns "" when there is
+// none, or when one of them already names the host that text would seed.
+func seedTargetFromRules(rules []db.AssetInterceptRule, text string) string {
+	_, textHost, _, textOK := parseTarget(text)
+	rules = slices.Clone(rules)
+	slices.SortStableFunc(rules, func(a, b db.AssetInterceptRule) int { return cmp.Compare(a.ID, b.ID) })
+	first := ""
+	for _, r := range rules {
+		p := strings.TrimSpace(r.Pattern)
+		if !r.Enabled || r.Action != "allow" || p == "" {
+			continue
+		}
+		target := ""
+		switch r.Kind {
+		case "exact_url", "exact_ip":
+			target = p
+		case "exact_domain":
+			target = "https://" + p
+		default:
+			continue
+		}
+		_, host, _, ok := parseTarget(target)
+		if !ok {
+			continue
+		}
+		if textOK && host == textHost {
+			return ""
+		}
+		if first == "" {
+			first = target
+		}
+	}
+	return first
 }

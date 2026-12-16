@@ -47,6 +47,23 @@ COPY --from=build /out/ /usr/local/bin/
 USER 10001:10001
 WORKDIR /workspace
 
+# Browser MCP: the panel's "browser" server for ARTEX_SANDBOX=required. Keep the
+# version in sync with PLAYWRIGHT_MCP_VERSION in Dockerfile
+# (server/playwright_pins_test.go checks it). certutil (libnss3-tools) lets the
+# bridge add the recording CA to Chromium's trust store.
+FROM runtime AS browser
+ARG PLAYWRIGHT_MCP_VERSION=0.0.86
+USER root
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN npm install -g --no-audit --no-fund "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
+    && "$(npm root -g)/@playwright/mcp/node_modules/.bin/playwright-core" install --with-deps chromium \
+    && apt-get update && apt-get install -y --no-install-recommends libnss3-tools \
+    && rm -rf /var/lib/apt/lists/* && npm cache clean --force \
+    && find / -xdev -perm /6000 -type f -exec chmod a-s {} + \
+    && command -v playwright-mcp && command -v certutil
+WORKDIR /workspace
+USER 10001:10001
+
 FROM runtime AS rea
 ARG TARGETARCH
 # Keep FRIDA_VERSION in sync with sandbox/rea/package-lock.json and

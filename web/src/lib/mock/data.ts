@@ -199,6 +199,11 @@ export const taskTemplates: TaskTemplate[] = [
     description:
       "Black-box penetration testing of the target's internet-facing exposure, covering sites, APIs and common admin entry points.",
     goal: "Identify and verify security issues that could lead to unauthorized access, sensitive data exposure or server compromise.",
+    goals: [
+      { text: "Map the external attack surface and identify reachable services" },
+      { text: "Verify authentication and authorization boundaries on exposed applications", vulnclass: "auth" },
+      { text: "Confirm and document exploitable injection or data-exposure issues", vulnclass: "injection" },
+    ],
     created_at: T("2026-11-08T08:00:00Z"),
     updated_at: T("2026-11-13T08:00:00Z"),
   },
@@ -3687,6 +3692,22 @@ interceptHistory.unshift({
   reason: "[model] Write the existing check conclusions into a local report without modifying business data.",
   created_at: T("2026-11-14T08:00:00Z"),
   decided_at: T("2026-11-14T08:00:02Z"),
+  conv_title: "",
+  conv_agent_key: "",
+  rule_name: "",
+});
+
+// A pending target-gate request, so the approval queue can offer the egress grant.
+interceptHistory.unshift({
+  id: 95,
+  task_id: "t-acme-web",
+  agent_name: "work#2",
+  tool_name: "WebFetch",
+  tool_input: { url: "https://app.example.com/" },
+  status: "pending",
+  decision_source: "target",
+  reason: "target app.example.com:443 is not approved",
+  created_at: T("2026-11-14T09:00:00Z"),
   conv_title: "",
   conv_agent_key: "",
   rule_name: "",

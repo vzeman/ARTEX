@@ -185,6 +185,23 @@ func ValidateExecRequest(req *ExecRequest) error {
 		}
 		req.Workdir = clean
 	}
+	if len(req.PathGrants) > MaxPathGrants {
+		return fmt.Errorf("%w: more than %d path grants", ErrBadRequest, MaxPathGrants)
+	}
+	seenGrant := map[string]bool{}
+	kept := req.PathGrants[:0:0]
+	for _, g := range req.PathGrants {
+		if _, err := g.LandlockRule(); err != nil {
+			return fmt.Errorf("%w: %v", ErrBadRequest, err)
+		}
+		key := g.Path + "\x00" + g.Access
+		if seenGrant[key] {
+			continue
+		}
+		seenGrant[key] = true
+		kept = append(kept, g)
+	}
+	req.PathGrants = kept
 	if len(req.ScopeDomains) > MaxScopeEntries || len(req.ScopeCIDRs) > MaxScopeEntries {
 		return fmt.Errorf("%w: more than %d scope entries", ErrBadRequest, MaxScopeEntries)
 	}
@@ -250,10 +267,20 @@ func joinedLen(entries []string) int {
 }
 
 func canonScopeDomain(d string) (string, bool) {
-	if len(d) == 0 || len(d) > 253 {
+	if len(d) == 0 || len(d) > 254 {
 		return d, false
 	}
 	s := d
+	// "=" marks one exact host. The marker stays in the returned value so the
+	// egress policy does not treat the name as a suffix.
+	if strings.HasPrefix(s, "=") {
+		s = s[1:]
+		if s == "" || len(s) > 253 || strings.Contains(s, "=") || strings.HasPrefix(s, "*.") {
+			return d, false
+		}
+	} else if len(d) > 253 {
+		return d, false
+	}
 	if strings.HasPrefix(s, "*.") {
 		s = s[2:]
 	}
@@ -321,10 +348,15 @@ func validateCapture(c *ExecCapture) error {
 	}) {
 		return fmt.Errorf("%w: capture token is empty or not 1 to %d characters of [A-Za-z0-9_-]", ErrBadRequest, MaxCaptureTokenBytes)
 	}
-	if len(c.CACertPEM) > MaxCaptureCAPEMBytes {
+	return validateCaptureCA(c.CACertPEM)
+}
+
+// validateCaptureCA accepts PEM CA certificates only: no key, no leaf, no other text.
+func validateCaptureCA(caPEM string) error {
+	if len(caPEM) > MaxCaptureCAPEMBytes {
 		return fmt.Errorf("%w: capture CA exceeds %d bytes", ErrBadRequest, MaxCaptureCAPEMBytes)
 	}
-	rest := []byte(c.CACertPEM)
+	rest := []byte(caPEM)
 	n := 0
 	for {
 		var block *pem.Block

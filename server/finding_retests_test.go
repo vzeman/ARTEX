@@ -270,6 +270,13 @@ func TestRetestFixedUpdatesFindingThroughConversation(t *testing.T) {
 		if calls.Add(1) == 1 {
 			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixed-result", Name: "record_finding_retest_result", Input: json.RawMessage(`{"verdict":"fixed","summary":"fix is effective","evidence":"the original trigger condition no longer works; the normal control remains usable."}`)}}}, "tool_use", llm.Usage{}, nil
 		}
+		if calls.Load() == 2 {
+			// The first call had no negative control: nothing may be recorded yet.
+			if rows, err := s.m.pg.ListFindingRetests(fid); err != nil || len(rows) != 1 || rows[0].Verdict != "" {
+				t.Errorf("a fixed verdict without a negative control was recorded: %+v err=%v", rows, err)
+			}
+			return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "fixed-result-2", Name: "record_finding_retest_result", Input: json.RawMessage(`{"verdict":"fixed","summary":"fix is effective","evidence":"the original trigger condition no longer works.","negative_control":"GET /orders/1 as owner still returns 200"}`)}}}, "tool_use", llm.Usage{}, nil
+		}
 		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("conclusion saved")}}, "end_turn", llm.Usage{}, nil
 	}})
 	w := retestRequest(s.startFindingRetest, "POST", fid, `{}`)

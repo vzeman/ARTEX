@@ -136,3 +136,15 @@ func TestSkillPlaywrightInstallsMatchDockerfilePins(t *testing.T) {
 		t.Fatal("no Playwright install found in skills/; the playwright-cli skill should name its pinned version")
 	}
 }
+
+// The browser MCP image must run the same Playwright MCP release as the panel.
+func TestBrowserMCPImageUsesThePanelPlaywrightPin(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "Dockerfile.mcp-rea"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ARG PLAYWRIGHT_MCP_VERSION=" + dockerfilePlaywrightPins(t)["PLAYWRIGHT_MCP_VERSION"] + "\n"
+	if !strings.Contains(string(raw), want) {
+		t.Fatalf("Dockerfile.mcp-rea does not contain %q", want)
+	}
+}

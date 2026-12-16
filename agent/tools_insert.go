@@ -45,6 +45,11 @@ func assetInterceptCandidates(item assetInputItem) (domains, ips, urls []string)
 	return domains, ips, urls
 }
 
+// documentationDomainError tells the model that a name from an example is not a target.
+func documentationDomainError(domain string) string {
+	return fmt.Sprintf("%q is a documentation placeholder (RFC 2606), not a target of this task; use the real target from the task goal or scope", domain)
+}
+
 // assetInputLabel returns a short label for an asset item pending insertion, used
 // in interception explanation messages.
 func assetInputLabel(item assetInputItem) string {
@@ -305,6 +310,14 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					continue
 				}
 
+				if doc, err := t.as.UndeclaredDocumentationDomain(t.taskID, domains); err != nil {
+					errs = append(errs, errEntry{Index: i, Error: err.Error()})
+					continue
+				} else if doc != "" {
+					errs = append(errs, errEntry{Index: i, Error: documentationDomainError(doc)})
+					continue
+				}
+
 				typ := strings.TrimSpace(item.Type)
 				var id int64
 				var err error
@@ -556,6 +569,13 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 				}
 				if isADBEndpoint(e.Value) {
 					errs[strconv.Itoa(i)] = e.Value + " is a configured ADB platform endpoint, not a target"
+					continue
+				}
+				if doc, err := t.as.UndeclaredDocumentationDomain(t.taskID, []string{e.Value}); err != nil {
+					errs[strconv.Itoa(i)] = err.Error()
+					continue
+				} else if doc != "" {
+					errs[strconv.Itoa(i)] = documentationDomainError(doc)
 					continue
 				}
 				ts, err := t.as.AddAgentScope(t.taskID, strings.TrimSpace(e.Kind), e.Value, a.Reason, "agent")
