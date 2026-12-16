@@ -150,10 +150,31 @@ func Markdown(in Input) string {
 			fmt.Fprintf(&b, "- **Completeness**: %s. %s\n", c.Completeness.State, c.Completeness.Caveat)
 		}
 		fmt.Fprintf(&b, "- Ledger entries: %d, open gaps: %d\n", len(c.Entries), len(c.Gaps))
+		entryByKey := make(map[string]db.CoverageEntry, len(c.Entries))
+		for _, e := range c.Entries {
+			entryByKey[e.Surface+"\x00"+e.RiskArea+"\x00"+e.Vector] = e
+		}
 		for i, g := range c.Gaps {
 			if i == reportMaxGaps {
 				fmt.Fprintf(&b, "- and %d more (see the coverage API)\n", len(c.Gaps)-reportMaxGaps)
 				break
+			}
+			if g.Kind == db.GapNeedsFollowUp {
+				if e, ok := entryByKey[g.Surface+"\x00"+g.RiskArea+"\x00"+g.Vector]; ok {
+					why := strings.Join(strings.Fields(e.Reason), " ") // one line: it is agent text inside a list item
+					if why == "" {
+						why = strings.Join(strings.Fields(e.Evidence), " ")
+					}
+					if why == "" {
+						why = "no explanation was recorded for why this needs a follow-up."
+					}
+					risk := g.RiskArea
+					if g.Vector != "" {
+						risk += ", vector " + g.Vector
+					}
+					fmt.Fprintf(&b, "- **Still open**: %s (%s) \u2014 %s\n", g.Surface, risk, why)
+					continue
+				}
 			}
 			fmt.Fprintf(&b, "- %s\n", g)
 		}
