@@ -5485,7 +5485,7 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 // `?deliverable=1` (or `true`) turns it on; anything else keeps the plain
 // report, so existing callers see the same output as before.
 func deliverableRequested(r *http.Request) bool {
-	v := r.URL.Query().Get("deliverable")
+	v := strings.TrimSpace(r.URL.Query().Get("deliverable"))
 	return v == "1" || strings.EqualFold(v, "true")
 }
 

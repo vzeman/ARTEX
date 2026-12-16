@@ -542,3 +542,20 @@ func TestMarkdownDefaultListsUnverifiedInPlace(t *testing.T) {
 		t.Fatalf("default report no longer lists the finding in place:\n%s", md)
 	}
 }
+
+// A finding whose verification is missing, unreadable, blocked or not assessed
+// is not machine-verified, so the deliverable withholds it too, and a report
+// with nothing verified claims no confirmed finding.
+func TestMarkdownDeliverableWithholdsEverythingNotVerified(t *testing.T) {
+	nodes := []*db.Node{reportNode(1, "high", "missing row"), reportNode(2, "high", "blocked one"), reportNode(3, "high", "not assessed one")}
+	rows := map[int64]db.FindingQuality{
+		2: {FindingMeta: db.FindingMeta{ID: 2, Status: db.FindingPending}, VerificationStatus: db.VerificationBlocked},
+		3: {FindingMeta: db.FindingMeta{ID: 3, Status: db.FindingPending}, VerificationStatus: db.VerificationNotAssessed},
+	}
+	for name, quality := range map[string]map[int64]db.FindingQuality{"rows": rows, "unavailable": nil} {
+		md := Markdown(Input{Title: "t", GeneratedAt: time.Unix(0, 0), DeliverableOnly: true, Findings: nodes, Quality: quality})
+		if !strings.Contains(md, "- Confirmed findings: **0**") || !strings.Contains(md, "not part of the deliverable): 3") {
+			t.Errorf("%s: not every unverified finding was withheld:\n%s", name, md)
+		}
+	}
+}
