@@ -391,6 +391,7 @@ func Open(dir, addr string) (*Traffic, error) {
 		db.Close()
 		return nil, fmt.Errorf("load the MITM CA: %w", err)
 	}
+	quietProxyLog()
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
 		SslInsecure: true,
