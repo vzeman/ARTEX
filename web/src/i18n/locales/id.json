@@ -3018,5 +3018,7 @@
   "Selecting copies the template's description, goal, ordered goals, category, and task-level rules; no link to the template is kept.": "Memilih templat menyalin deskripsi, tujuan, tujuan berurutan, kategori, dan aturan tingkat tugasnya; tidak ada tautan ke templat yang disimpan.",
   "Add at least one template goal or clear the template selection": "Tambahkan setidaknya satu tujuan templat atau hapus pilihan templat",
   "Every template goal needs text": "Setiap tujuan templat memerlukan teks",
-  "These goals are seeded directly into new tasks in this order; no LLM goal decomposition runs.": "Tujuan ini dimasukkan langsung ke tugas baru dalam urutan ini; tidak ada penguraian tujuan LLM yang berjalan."
+  "These goals are seeded directly into new tasks in this order; no LLM goal decomposition runs.": "Tujuan ini dimasukkan langsung ke tugas baru dalam urutan ini; tidak ada penguraian tujuan LLM yang berjalan.",
+  "Delete {count} selected findings?": "Hapus {count} temuan yang dipilih?",
+  "The selected findings will be permanently deleted and removed from the findings list, task findings tabs, and exploration graphs. This action cannot be undone.": "Temuan yang dipilih akan dihapus secara permanen dari daftar temuan, tab temuan tugas, dan grafik eksplorasi. Tindakan ini tidak dapat dibatalkan."
 }

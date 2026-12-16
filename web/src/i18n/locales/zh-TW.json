@@ -3018,5 +3018,7 @@
   "Selecting copies the template's description, goal, ordered goals, category, and task-level rules; no link to the template is kept.": "選取範本會複製其描述、目標、有序目標、類別和工作層級規則；不會保留與範本的連結。",
   "Add at least one template goal or clear the template selection": "至少新增一個範本目標，或清除範本選取",
   "Every template goal needs text": "每個範本目標都需要文字",
-  "These goals are seeded directly into new tasks in this order; no LLM goal decomposition runs.": "這些目標會依此順序直接注入新任務；不會執行 LLM 目標分解。"
+  "These goals are seeded directly into new tasks in this order; no LLM goal decomposition runs.": "這些目標會依此順序直接注入新任務；不會執行 LLM 目標分解。",
+  "Delete {count} selected findings?": "刪除所選的 {count} 項發現？",
+  "The selected findings will be permanently deleted and removed from the findings list, task findings tabs, and exploration graphs. This action cannot be undone.": "所選發現將永久刪除，並從發現清單、任務的發現標籤頁和探索圖表中移除。此操作無法復原。"
 }

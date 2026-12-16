@@ -3018,5 +3018,7 @@
   "Selecting copies the template's description, goal, ordered goals, category, and task-level rules; no link to the template is kept.": "A seleção copia a descrição, o objetivo, os objetivos ordenados, a categoria e as regras no nível da tarefa do modelo; nenhum vínculo com o modelo é mantido.",
   "Add at least one template goal or clear the template selection": "Adicione pelo menos um objetivo de modelo ou limpe a seleção do modelo",
   "Every template goal needs text": "Todo objetivo de modelo precisa de texto",
-  "These goals are seeded directly into new tasks in this order; no LLM goal decomposition runs.": "Estes objetivos são injetados diretamente nas novas tarefas nesta ordem; nenhuma decomposição de objetivos por LLM é executada."
+  "These goals are seeded directly into new tasks in this order; no LLM goal decomposition runs.": "Estes objetivos são injetados diretamente nas novas tarefas nesta ordem; nenhuma decomposição de objetivos por LLM é executada.",
+  "Delete {count} selected findings?": "Excluir {count} achados selecionados?",
+  "The selected findings will be permanently deleted and removed from the findings list, task findings tabs, and exploration graphs. This action cannot be undone.": "Os achados selecionados serão excluídos permanentemente e removidos da lista de achados, das abas de achados das tarefas e dos gráficos de exploração. Esta ação não pode ser desfeita."
 }
